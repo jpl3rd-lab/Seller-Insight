@@ -52,6 +52,49 @@ const parseNumber = (value) => {
   return Number.isFinite(numeric) ? numeric : 0;
 };
 
+// Data normalization helpers. These keep the UI demo-data friendly today and
+// make it easier to swap in SimplyRETS / NWMLS IDX responses later without
+// rebuilding the visible sections.
+const normalizeListingFromIdx = (listing = {}) => ({
+  id: listing.mlsId || listing.listingId || listing.id || `${listing.address || "listing"}-${listing.listPrice || listing.closePrice || "price"}`,
+  address:
+    listing.address?.full ||
+    listing.address?.street ||
+    listing.address ||
+    listing.unparsedAddress ||
+    "Address unavailable",
+  city: listing.address?.city || listing.city || "",
+  zip: listing.address?.postalCode || listing.zip || "",
+  price: Number(listing.closePrice || listing.soldPrice || listing.listPrice || listing.price || 0),
+  beds: listing.property?.bedrooms || listing.beds || listing.bedrooms || null,
+  baths: listing.property?.bathsFull || listing.baths || listing.bathrooms || null,
+  sqft: listing.property?.area || listing.sqft || listing.livingArea || null,
+  status: listing.standardStatus || listing.status || "",
+  daysOnMarket: listing.daysOnMarket || listing.dom || listing.daysActive || null,
+  listDate: listing.listDate || listing.listingDate || null,
+  closeDate: listing.closeDate || listing.soldDate || null,
+  listPrice: Number(listing.listPrice || 0),
+  mediaUrl: listing.photos?.[0] || listing.media?.[0]?.url || listing.photo || null,
+  courtesyOf: listing.listOfficeName || listing.officeName || listing.courtesyOf || "",
+  mlsDisclaimer: listing.disclaimer || IDX_DISCLOSURE,
+});
+
+const buildSimplyRetsMapping = () => ({
+  subjectProperty: "property/address, property/beds, property/baths, property/area, listPrice/closePrice",
+  closedComps: "closed listings filtered by radius, property type, beds/baths, close date, and price band",
+  activeCompetition: "active listings filtered by radius, property type, beds/baths, price band, and days on market",
+  marketStats: "derived from closed + active listings: sold count, active count, average DOM, sale-to-list ratio, median price",
+  complianceFields: [
+    "mlsId",
+    "standardStatus",
+    "listOfficeName",
+    "listAgentName",
+    "lastUpdated",
+    "dataSource",
+    "IDX disclosure",
+  ],
+});
+
 function getWashingtonREETBreakdown(salePrice) {
   const price = Math.max(0, Number(salePrice) || 0);
 
@@ -453,6 +496,8 @@ export default function SellerEducationMobileFirstHomepage() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [addressQuery, setAddressQuery] = useState("");
   const [selectedHome, setSelectedHome] = useState(null);
+  const [listingData, setListingData] = useState({ active: [], closed: [], activeError: false, closedError: false });
+  const [searchError, setSearchError] = useState("");
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [showLead, setShowLead] = useState(false);
   const [submitted, setSubmitted] = useState(false);
@@ -481,7 +526,7 @@ export default function SellerEducationMobileFirstHomepage() {
     );
   }, [addressQuery]);
 
-  const market = selectedHome ? marketByZip[selectedHome.zip] : marketByZip["98052"];
+  const market = { demand: "Unavailable", sold: listingData.closedError ? null : listingData.closed.length, active: listingData.activeError ? null : listingData.active.length, dom: null, listSale: null, median: null };
 
   const reetBreakdown = useMemo(() => getWashingtonREETBreakdown(calc.value), [calc.value]);
   const localTax = selectedHome ? localTaxByZip[selectedHome.zip] || localTaxByZip.default : localTaxByZip.default;
@@ -537,36 +582,69 @@ export default function SellerEducationMobileFirstHomepage() {
     );
   }, []);
 
-  const timingScore = useMemo(() => {
-    const base = market.demand === "High" ? 88 : market.demand === "Strong" ? 81 : 74;
-    const domBoost = market.dom <= 10 ? 5 : market.dom <= 17 ? 2 : 0;
-    return Math.min(96, base + domBoost);
-  }, [market]);
+  const timingScore = null;
 
-  const nearbySales = useMemo(() => {
-    const multiplier = calc.value / 1245000;
-    return nearbySalesBase.map((sale, index) => ({
-      ...sale,
-      price: Math.round((sale.price * multiplier + index * 12000) / 1000) * 1000,
-    }));
+  const listingDetail = (item) => [item.beds != null ? `${item.beds} bed` : null, item.baths != null ? `${item.baths} bath` : null, item.sqft != null ? `${item.sqft.toLocaleString()} sqft` : null].filter(Boolean).join(" • ") || "Details unavailable";
+  const nearbySales = listingData.closed.filter(item => item.closePrice > 0).map(item => ({
+    address: item.address, price: item.closePrice,
+    detail: `${listingDetail(item)} • ${item.daysOnMarket == null ? "Sold speed unavailable" : `Sold in ${item.daysOnMarket} days`}`,
+    delta: item.listPrice > 0 ? `${((item.closePrice / item.listPrice - 1) * 100).toFixed(1)}% vs list` : "Unavailable",
+    courtesy: item.listingCourtesy,
+  }));
+  const competingListings = listingData.active.filter(item => item.listPrice > 0).map(item => ({
+    address: item.address, price: item.listPrice, detail: listingDetail(item),
+    daysActive: item.daysOnMarket, insight: "Active demo listing in the requested ZIP code.", courtesy: item.listingCourtesy,
+  }));
+
+  const pricingStrategies = useMemo(() => {
+    const roundTo900 = (value) => Math.max(0, Math.round(value / 10000) * 10000 - 100);
+
+    return [
+      {
+        label: "Aggressive",
+        price: roundTo900(calc.value * 0.985),
+        tone: "Creates early urgency",
+        summary: "Designed to compete hard against active listings and encourage faster buyer response.",
+        bullets: ["More showing activity", "Stronger first-week attention", "Potentially less room for concessions"],
+      },
+      {
+        label: "Balanced",
+        price: roundTo900(calc.value * 1.005),
+        tone: "Most likely launch strategy",
+        summary: "Balances pricing confidence with buyer search behavior and nearby competition.",
+        bullets: ["Strong exposure", "Defensible value range", "Best fit for most sellers"],
+        featured: true,
+      },
+      {
+        label: "Premium",
+        price: roundTo900(calc.value * 1.035),
+        tone: "Tests upper market demand",
+        summary: "Aims for higher upside, but may require stronger condition, presentation, and patience.",
+        bullets: ["Higher potential ceiling", "More sensitive to competition", "Longer market time risk"],
+      },
+    ];
   }, [calc.value]);
 
-  const selectAddress = (home) => {
-    setAddressQuery(home.address);
-    setIsAnalyzing(true);
-    setShowLead(false);
-    setSubmitted(false);
-    setTimeout(() => {
-      setSelectedHome(home);
-      setCalc((prev) => ({ ...prev, value: home.value, mortgage: home.mortgage }));
-      setIsAnalyzing(false);
+  const analyzeTypedAddress = async () => {
+    if (isAnalyzing) return;
+    const address = addressQuery.trim();
+    const zip = address.match(/\b(\d{5})(?:-\d{4})?\s*$/)?.[1];
+    if (!zip) { setSearchError("Enter your address including a five-digit ZIP code."); return; }
+    setSearchError(""); setIsAnalyzing(true); setSelectedHome(null);
+    setShowLead(false); setSubmitted(false); setShowReport(false);
+    setListingData({ active: [], closed: [], activeError: false, closedError: false });
+    const load = async (status) => {
+      const response = await fetch(`/api/search?zip=${encodeURIComponent(zip)}&status=${status}&limit=50`);
+      const data = await response.json();
+      if (!response.ok || !data.success || !Array.isArray(data.listings)) throw new Error("Listing search failed");
+      return data.listings.filter(item => String(item.zip).slice(0, 5) === zip && item.status === status);
+    };
+    try {
+      const [active, closed] = await Promise.allSettled([load("Active"), load("Closed")]);
+      setListingData({ active: active.status === "fulfilled" ? active.value : [], closed: closed.status === "fulfilled" ? closed.value.sort((a,b) => (Date.parse(b.closeDate)||0)-(Date.parse(a.closeDate)||0)) : [], activeError: active.status === "rejected", closedError: closed.status === "rejected" });
+      setSelectedHome({ address, zip, city: "ZIP " + zip });
       setTimeout(() => document.querySelector("#dashboard")?.scrollIntoView({ behavior: "smooth" }), 50);
-    }, 900);
-  };
-
-  const analyzeTypedAddress = () => {
-    const exact = filteredSuggestions[0] || addressSuggestions[0];
-    selectAddress(exact);
+    } finally { setIsAnalyzing(false); }
   };
 
   const updateCalc = (field, value) => {
@@ -574,39 +652,149 @@ export default function SellerEducationMobileFirstHomepage() {
     setCalc((prev) => ({ ...prev, [field]: numeric }));
   };
 
-  const buildSellerReportPayload = () => ({
-    contact: {
-      name: form.name,
-      phone: form.phone,
-      email: form.email,
-      timeline: form.timeline,
-    },
-    property: {
+  const sellerInsightData = useMemo(() => {
+    const property = {
       address: selectedHome?.address || addressQuery || "Property Address Not Selected",
       city: selectedHome?.city || "",
       zip: selectedHome?.zip || "",
       beds: selectedHome?.beds || null,
       baths: selectedHome?.baths || null,
       sqft: selectedHome?.sqft || null,
-    },
-    calculator: {
-      estimatedSalePrice: calc.value,
+      estimatedValue: calc.value,
       mortgagePayoff: calc.mortgage,
-      commissionRate: calc.commissionRate,
-      titleEscrowFee: calc.titleEscrowFee,
-    },
-    totals,
-    taxes: {
-      reetBreakdown,
-      localTax,
-    },
-    market: {
-      ...market,
+    };
+
+    const marketStats = {
+      zip: property.zip,
+      demand: market.demand,
+      recentSalesCount: market.sold,
+      activeListingsCount: market.active,
+      averageDaysOnMarket: market.dom,
+      saleToListRatio: market.listSale,
+      medianPrice: market.median,
       timingScore,
+    };
+
+    const financials = {
+      calculator: {
+        estimatedSalePrice: calc.value,
+        mortgagePayoff: calc.mortgage,
+        commissionRate: calc.commissionRate,
+        titleEscrowFee: calc.titleEscrowFee,
+      },
+      totals,
+      buyerPaymentEstimate,
+      taxes: {
+        reetBreakdown,
+        localTax,
+      },
+    };
+
+    const strategy = {
+      pricingRecommendations: pricingStrategies,
+      insightSections: [
+        "Seller Preview",
+        "Recent Nearby Sales",
+        "Buyer Demand Snapshot",
+        "Seller Insight Score™",
+        "Competing Listings",
+        "Pricing Position Analyzer",
+        "Market Timing Forecast",
+        "Seller Action Plan",
+        "Net Proceeds Calculator",
+      ],
+      primaryRecommendation:
+        pricingStrategies.find((item) => item.featured)?.label ||
+        pricingStrategies[1]?.label ||
+        "Balanced",
+    };
+
+    const contact = {
+      name: form.name,
+      phone: form.phone,
+      email: form.email,
+      timeline: form.timeline,
+    };
+
+    const sellerReportPayload = {
+      reportType: "Seller Strategy Report",
+      brand: "Seller Insight",
+      preparedBy: {
+        name: ADVISOR_NAME,
+        title: ADVISOR_TITLE,
+        brokerage: BROKERAGE_NAME,
+      },
+      contact,
+      property,
+      marketStats,
       nearbySales,
-    },
-    generatedAt: new Date().toISOString(),
-  });
+      activeCompetition: competingListings,
+      pricingRecommendations: pricingStrategies,
+      financials,
+      strategy,
+      compliance: {
+        brokerage: BROKERAGE_NAME,
+        idxDisclosure: IDX_DISCLOSURE,
+        mlsDataTimestamp: MLS_DATA_TIMESTAMP,
+        dmcaEmail: DMCA_EMAIL,
+      },
+      simplyRetsMapping: buildSimplyRetsMapping(),
+      generatedAt: new Date().toISOString(),
+    };
+
+    const crmPayload = {
+      source: "Seller Insight Website",
+      leadType: "Seller",
+      leadStage: submitted ? "Report Requested" : "Preview Viewed",
+      contact,
+      propertyAddress: property.address,
+      propertyZip: property.zip,
+      estimatedValue: property.estimatedValue,
+      estimatedNetProceeds: totals.net,
+      sellerInsightScore: timingScore,
+      timeline: form.timeline,
+      requestedReport: submitted,
+      tags: [
+        "Seller Insight",
+        "Seller Lead",
+        property.zip ? `ZIP ${property.zip}` : "ZIP Unknown",
+        market.demand ? `Demand ${market.demand}` : "Demand Unknown",
+      ],
+      notes: `Seller preview for ${property.address}. Estimated value ${formatCurrency(property.estimatedValue)}. Estimated net ${formatCurrency(totals.net)}. Market demand ${market.demand}.`,
+    };
+
+    return {
+      property,
+      nearbySales,
+      activeCompetition: competingListings,
+      marketStats,
+      pricingRecommendations: pricingStrategies,
+      financials,
+      strategy,
+      sellerReportPayload,
+      crmPayload,
+      simplyRetsMapping: buildSimplyRetsMapping(),
+    };
+  }, [
+    selectedHome,
+    addressQuery,
+    calc,
+    market,
+    timingScore,
+    nearbySales,
+    competingListings,
+    pricingStrategies,
+    totals,
+    buyerPaymentEstimate,
+    reetBreakdown,
+    localTax,
+    form,
+    submitted,
+  ]);
+
+  const buildSellerReportPayload = () => sellerInsightData.sellerReportPayload;
+
+  const buildCrmPayload = () => sellerInsightData.crmPayload;
 
   const submitLead = async (e) => {
     e.preventDefault();
@@ -618,7 +806,7 @@ export default function SellerEducationMobileFirstHomepage() {
       const response = await fetch("/api/seller-report", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildSellerReportPayload()),
+        body: JSON.stringify({ report: buildSellerReportPayload(), crm: buildCrmPayload() }),
       });
 
       if (!response.ok) {
@@ -631,6 +819,21 @@ export default function SellerEducationMobileFirstHomepage() {
       setDeliveryStatus("demo");
       setDeliveryMessage("Demo mode: report preview is ready. Connect /api/seller-report to email the PDF automatically.");
     }
+
+    setShowLead(false);
+    setTimeout(() => setShowReport(true), 150);
+  };
+
+  const fullReportUnlocked = submitted;
+
+  const requestReport = () => {
+    setSearchError("Automated seller reports are not available in demo mode.");
+    document.querySelector("#top")?.scrollIntoView({ behavior: "smooth" });
+    return;
+    setShowLead(true);
+    setTimeout(() => {
+      document.querySelector("#lead")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 50);
   };
 
   if (activeSellerPage) {
@@ -638,7 +841,7 @@ export default function SellerEducationMobileFirstHomepage() {
   }
 
   return (
-    <div className="min-h-screen scroll-smooth bg-white text-slate-950 antialiased">
+    <div className="min-h-screen scroll-smooth bg-white pb-24 text-slate-950 antialiased md:pb-0">
       <header className="sticky top-0 z-50 border-b border-slate-100 bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-4 sm:px-6 lg:px-8">
           <a href="#top" className="flex items-center gap-3">
@@ -699,25 +902,13 @@ export default function SellerEducationMobileFirstHomepage() {
                 <div className="relative">
                   <div className="flex items-center gap-3 rounded-2xl bg-slate-50 px-4 py-3">
                     <Search className="text-slate-400" size={20} />
-                    <input value={addressQuery} onChange={(e) => { setAddressQuery(e.target.value); setSelectedHome(null); }} onKeyDown={(e) => e.key === "Enter" && analyzeTypedAddress()} placeholder="Enter your home address" className="min-w-0 flex-1 bg-transparent text-base font-medium outline-none placeholder:text-slate-400" />
+                    <input disabled={isAnalyzing} value={addressQuery} onChange={(e) => { setAddressQuery(e.target.value); setSelectedHome(null); }} onKeyDown={(e) => e.key === "Enter" && analyzeTypedAddress()} placeholder="Enter your home address" className="min-w-0 flex-1 bg-transparent text-base font-medium outline-none placeholder:text-slate-400" />
                   </div>
-                  {addressQuery.length > 0 && !selectedHome && !isAnalyzing && (
-                    <div className="absolute left-0 right-0 top-[58px] z-20 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
-                      {filteredSuggestions.slice(0, 4).map((home) => (
-                        <button key={home.address} onClick={() => selectAddress(home)} className="flex w-full items-start gap-3 border-b border-slate-100 px-4 py-3 text-left last:border-0 hover:bg-blue-50">
-                          <MapPin className="mt-0.5 text-blue-700" size={18} />
-                          <span>
-                            <span className="block text-sm font-bold text-slate-950">{home.address}</span>
-                            <span className="mt-1 block text-xs text-slate-500">{home.beds} bed • {home.baths} bath • {home.sqft.toLocaleString()} sqft</span>
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
-                <button onClick={analyzeTypedAddress} className="mt-3 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-100 transition hover:bg-blue-800">
+                <button disabled={isAnalyzing} onClick={analyzeTypedAddress} className="mt-3 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-100 transition hover:bg-blue-800">
                   See My Seller Insights
                 </button>
+                {searchError && <p role="alert" className="mt-2 text-sm text-red-700">{searchError}</p>}
               </div>
 
               <div className="mt-5 rounded-2xl border border-blue-100 bg-blue-50/70 px-4 py-3 shadow-sm">
@@ -756,7 +947,7 @@ export default function SellerEducationMobileFirstHomepage() {
             <motion.section initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="px-4 py-14 text-center">
               <Loader2 className="mx-auto animate-spin text-blue-700" size={36} />
               <h2 className="mt-5 text-2xl font-semibold tracking-tight">Analyzing your local seller market...</h2>
-              <p className="mt-2 text-sm text-slate-500">Checking value range, buyer demand, estimated proceeds, and nearby activity.</p>
+              <p className="mt-2 text-sm text-slate-500">Retrieving available demo listing records.</p>
             </motion.section>
           )}
         </AnimatePresence>
@@ -773,12 +964,12 @@ export default function SellerEducationMobileFirstHomepage() {
                 <a href="#net" className="rounded-2xl bg-blue-700 px-5 py-4 text-center text-sm font-bold text-white shadow-lg shadow-blue-100">Calculate Net Proceeds</a>
               </div>
 
+              <p className="mt-4 rounded-xl bg-blue-50 p-4 text-sm text-slate-700">NWMLS demo dataset — not a live market report. Listings are matched by ZIP only, not verified comparable properties. Home value, buyer demand and timing scores are not available yet. Enter your own sale price and payoff in the calculator.</p>
               <div className="mt-8 grid gap-4 md:grid-cols-3">
-                <InsightCard icon={Home} label="Estimated Value" value={formatCurrency(calc.value)} sub={`${formatCurrency(calc.value * 0.96)} – ${formatCurrency(calc.value * 1.04)}`} />
-                <InsightCard icon={BarChart3} label="Buyer Demand" value={market.demand} sub={`${market.sold} recent sales in ${selectedHome.zip}`} green />
-                <InsightCard icon={CalendarDays} label="Timing Score" value={`${timingScore}/100`} sub={`${market.dom} avg. days on market`} green />
+                <InsightCard icon={Home} label="Estimated Value" value="Unavailable" sub="Property valuation not connected" />
+                <InsightCard icon={BarChart3} label="Active demo records" value={listingData.activeError ? "Unavailable" : String(competingListings.length)} sub="Up to 50 returned records" />
+                <InsightCard icon={CalendarDays} label="Closed demo records" value={listingData.closedError ? "Unavailable" : String(nearbySales.length)} sub="Up to 50 returned records" />
               </div>
-
               <div className="mt-6 rounded-[2rem] border border-slate-200 bg-slate-50 p-5 sm:p-6">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                   <div>
@@ -795,10 +986,61 @@ export default function SellerEducationMobileFirstHomepage() {
 
         <AnimatePresence>
           {selectedHome && !isAnalyzing && (
-            <RecentNearbySales nearbySales={nearbySales} selectedHome={selectedHome} />
+            <RecentNearbySales nearbySales={nearbySales} selectedHome={selectedHome} unavailable={listingData.closedError} />
           )}
         </AnimatePresence>
 
+        <AnimatePresence>
+          {/* Advanced analytics disabled until verified data is available. */}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {/* Advanced analytics disabled until verified data is available. */}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {showLead && !fullReportUnlocked && (
+            <motion.section
+              id="lead"
+              initial={{ opacity: 0, y: 18 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 18 }}
+              className="mx-auto max-w-3xl px-4 pb-14 sm:px-6 lg:px-8"
+            >
+              <LeadPanel
+                showLead={showLead}
+                setShowLead={setShowLead}
+                submitted={submitted}
+                setSubmitted={setSubmitted}
+                form={form}
+                setForm={setForm}
+                submitLead={submitLead}
+                selectedHome={selectedHome}
+                onViewReport={() => setShowReport(true)}
+                deliveryStatus={deliveryStatus}
+                deliveryMessage={deliveryMessage}
+              />
+            </motion.section>
+          )}
+        </AnimatePresence>
+
+            <AnimatePresence>
+              {selectedHome && !isAnalyzing && (
+                <CompetingListingsSnapshot competingListings={competingListings} selectedHome={selectedHome} unavailable={listingData.activeError} />
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {/* Advanced analytics disabled until verified data is available. */}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {/* Advanced analytics disabled until verified data is available. */}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {/* Advanced analytics disabled until verified data is available. */}
+            </AnimatePresence>
         <section id="net" className="mx-auto max-w-6xl px-4 py-14 sm:px-6 lg:px-8">
           <div className="max-w-3xl">
             <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-700">Seller financial planning</p>
@@ -981,7 +1223,6 @@ export default function SellerEducationMobileFirstHomepage() {
                 </div>
               </div>
 
-              <LeadPanel showLead={showLead} setShowLead={setShowLead} submitted={submitted} setSubmitted={setSubmitted} form={form} setForm={setForm} submitLead={submitLead} selectedHome={selectedHome} onViewReport={() => setShowReport(true)} deliveryStatus={deliveryStatus} deliveryMessage={deliveryMessage} />
             </div>
 
             <div className="space-y-5 lg:sticky lg:top-24">
@@ -1017,6 +1258,35 @@ export default function SellerEducationMobileFirstHomepage() {
             </div>
           </div>
         </section>
+
+
+        <SellerStrategyReportCTA onRequestReport={requestReport} />
+
+        <AnimatePresence>
+          {showLead && (
+            <motion.section
+              initial={{ opacity: 0, y: 18 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 18 }}
+              className="mx-auto max-w-3xl px-4 pb-14 sm:px-6 lg:px-8"
+            >
+              <LeadPanel
+                showLead={showLead}
+                setShowLead={setShowLead}
+                submitted={submitted}
+                setSubmitted={setSubmitted}
+                form={form}
+                setForm={setForm}
+                submitLead={submitLead}
+                selectedHome={selectedHome}
+                onViewReport={() => setShowReport(true)}
+                deliveryStatus={deliveryStatus}
+                deliveryMessage={deliveryMessage}
+              />
+            </motion.section>
+          )}
+        </AnimatePresence>
+
 
         <section id="resources" className="bg-slate-50/70 px-4 py-14 sm:px-6 lg:px-8">
           <div className="mx-auto max-w-6xl">
@@ -1146,7 +1416,7 @@ export default function SellerEducationMobileFirstHomepage() {
       </main>
 
       <AnimatePresence>
-        {showReport && (
+        {false && showReport && (
           <SellerReportModal
             selectedHome={selectedHome}
             calc={calc}
@@ -1156,25 +1426,177 @@ export default function SellerEducationMobileFirstHomepage() {
             form={form}
             reetBreakdown={reetBreakdown}
             localTax={localTax}
+            nearbySales={nearbySales}
+            competingListings={competingListings}
+            pricingStrategies={pricingStrategies}
             onClose={() => setShowReport(false)}
           />
         )}
       </AnimatePresence>
 
-      <div className="fixed inset-x-0 bottom-0 z-50 border-t border-slate-200 bg-white/95 p-3 backdrop-blur md:hidden">
-        <div className="flex items-center justify-between gap-3 rounded-2xl bg-slate-950 px-4 py-3 text-white shadow-xl shadow-slate-300">
+      <div className="fixed inset-x-0 bottom-0 z-50 border-t border-slate-200 bg-white/95 p-3 shadow-[0_-10px_30px_rgba(15,23,42,0.12)] backdrop-blur md:hidden print:hidden">
+        <div className="grid grid-cols-[1fr_auto] items-center gap-3 rounded-2xl bg-slate-950 px-4 py-3 text-white shadow-xl shadow-slate-300">
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-slate-300">Estimated Net</p>
-            <p className="text-xl font-bold text-emerald-400">{formatCurrency(totals.net)}</p>
+            <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-300">Seller Insight Score™</p>
+            <div className="mt-1 flex items-end gap-3">
+              <p className="text-xl font-bold text-emerald-400">Unavailable</p>
+              <p className="pb-0.5 text-xs font-semibold text-slate-300">Net: {formatCurrency(totals.net)}</p>
+            </div>
           </div>
-          <div className="text-right">
-            <p className="text-[11px] font-semibold text-slate-300">Net Rate</p>
-            <p className="text-sm font-bold">{calc.value > 0 ? ((totals.net / calc.value) * 100).toFixed(1) : "0.0"}%</p>
+          <button
+            type="button"
+            onClick={requestReport}
+            className="rounded-xl bg-blue-600 px-4 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-blue-500"
+          >
+            Get Report
+          </button>
+        </div>
+      </div>    </div>
+  );
+}
+
+
+
+function FullReportGate({ selectedHome, onRequestReport }) {
+  const lockedItems = [
+    "Competing listings",
+    "Pricing position analyzer",
+    "Market timing forecast",
+    "Seller action plan",
+    "Net proceeds calculator",
+    "Downloadable strategy report",
+  ];
+
+  return (
+    <section id="unlock-report" className="bg-white px-4 py-14 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
+        <div className="overflow-hidden rounded-[2.5rem] border border-blue-100 bg-gradient-to-br from-blue-50 via-white to-slate-50 shadow-xl shadow-blue-100/60">
+          <div className="grid gap-0 lg:grid-cols-[1.05fr_.95fr] lg:items-stretch">
+            <div className="p-6 sm:p-8 lg:p-10">
+              <div className="inline-flex items-center gap-2 rounded-full border border-blue-100 bg-white px-4 py-2 text-xs font-bold uppercase tracking-[0.16em] text-blue-700 shadow-sm">
+                <LockKeyhole size={15} /> Full seller report locked
+              </div>
+
+              <h2 className="mt-5 max-w-2xl text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl lg:text-5xl">
+                Unlock your full Seller Strategy Report.
+              </h2>
+
+              <p className="mt-4 max-w-2xl text-sm leading-7 text-slate-600 sm:text-base">
+                Your preview is ready for {selectedHome?.address || "the selected property"}. Get the full report with pricing strategy, active competition, market timing, action plan, and proceeds analysis.
+              </p>
+
+              <button
+                type="button"
+                onClick={onRequestReport}
+                className="mt-7 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-blue-100 transition hover:bg-blue-800 sm:w-auto"
+              >
+                Get My Seller Strategy Report
+              </button>
+
+              <p className="mt-4 text-xs leading-5 text-slate-500">
+                No obligation. Your information is used only to prepare and send your seller strategy report.
+              </p>
+            </div>
+
+            <div className="border-t border-blue-100 bg-white/70 p-6 sm:p-8 lg:border-l lg:border-t-0 lg:p-10">
+              <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-700">
+                What unlocks next
+              </p>
+
+              <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+                {lockedItems.map((item) => (
+                  <div key={item} className="flex items-start gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-sm leading-6 text-slate-700 shadow-sm">
+                    <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-600" size={18} />
+                    <span>{item}</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-6 rounded-[1.6rem] border border-slate-200 bg-slate-950 p-5 text-white">
+                <div className="flex items-start gap-3">
+                  <Sparkles className="mt-0.5 shrink-0 text-blue-200" size={22} />
+                  <p className="text-sm leading-6 text-slate-200">
+                    This keeps the site helpful first, then converts serious sellers after they have seen meaningful value.
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
-          <a href="#net" className="rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-bold text-white">Adjust</a>
         </div>
       </div>
-    </div>
+    </section>
+  );
+}
+
+function SellerStrategyReportCTA({ onRequestReport }) {
+  const includedItems = [
+    "Estimated market value",
+    "Net proceeds estimate",
+    "Recent nearby sales",
+    "Buyer demand snapshot",
+    "Competing listings",
+    "Seller Insight Score™",
+    "Pricing strategy recommendations",
+  ];
+
+  return (
+    <section id="seller-report" className="bg-white px-4 py-14 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
+        <div className="overflow-hidden rounded-[2.5rem] border border-slate-200 bg-slate-950 shadow-xl shadow-slate-200">
+          <div className="grid gap-0 lg:grid-cols-[1.05fr_.95fr]">
+            <div className="p-6 text-white sm:p-8 lg:p-10">
+              <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/10 px-4 py-2 text-xs font-bold uppercase tracking-[0.16em] text-blue-100">
+                <Sparkles size={15} /> Custom seller strategy
+              </div>
+
+              <h2 className="mt-5 max-w-2xl text-3xl font-semibold tracking-tight sm:text-4xl lg:text-5xl">
+                Get your personalized seller strategy report.
+              </h2>
+
+              <p className="mt-4 max-w-2xl text-sm leading-7 text-slate-300 sm:text-base">
+                Turn your preview into a clear seller plan with valuation, proceeds, recent sales, competition, market timing, and pricing recommendations.
+              </p>
+
+              <button
+                type="button"
+                onClick={onRequestReport}
+                className="mt-7 inline-flex w-full items-center justify-center rounded-2xl bg-blue-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-blue-950/30 transition hover:bg-blue-500 sm:w-auto"
+              >
+                Get My Seller Strategy Report
+              </button>
+
+              <p className="mt-4 text-xs leading-5 text-slate-400">
+                No obligation. Built for sellers who want strategy before they list.
+              </p>
+            </div>
+
+            <div className="border-t border-white/10 bg-white/[0.04] p-6 sm:p-8 lg:border-l lg:border-t-0 lg:p-10">
+              <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-200">
+                Included in your report
+              </p>
+
+              <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+                {includedItems.map((item) => (
+                  <div key={item} className="flex items-start gap-3 rounded-2xl border border-white/10 bg-white/10 p-4 text-sm leading-6 text-slate-100">
+                    <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-300" size={18} />
+                    <span>{item}</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-6 rounded-[1.6rem] border border-blue-300/20 bg-blue-400/10 p-5">
+                <div className="flex items-start gap-3">
+                  <ClipboardList className="mt-0.5 shrink-0 text-blue-200" size={22} />
+                  <p className="text-sm leading-6 text-blue-50">
+                    Designed to help you compare pricing scenarios, buyer demand, and likely negotiation pressure before deciding when and how to list.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -1376,7 +1798,7 @@ function Footer({ onNavigate, compact = false }) {
 }
 
 
-function RecentNearbySales({ nearbySales, selectedHome }) {
+function RecentNearbySales({ nearbySales, selectedHome, unavailable }) {
   return (
     <section id="recent-sales" className="bg-slate-50/70 px-4 py-14 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-6xl">
@@ -1392,6 +1814,7 @@ function RecentNearbySales({ nearbySales, selectedHome }) {
           </p>
         </div>
 
+        {!nearbySales.length && <p className="mt-5 text-sm text-slate-600">{unavailable ? "Listing data unavailable from the demo feed." : "No matching demo listings returned for this ZIP code."}</p>}
         <div className="mt-8 grid gap-4 md:grid-cols-3">
           {nearbySales.slice(0, 3).map((sale, index) => {
             const detailParts = sale.detail.split("•").map((part) => part.trim());
@@ -1411,6 +1834,7 @@ function RecentNearbySales({ nearbySales, selectedHome }) {
                     <h3 className="mt-2 text-lg font-bold tracking-tight text-slate-950">
                       {sale.address}
                     </h3>
+                    {sale.courtesy && <p className="text-xs text-slate-500">Listing courtesy of {sale.courtesy}</p>}
                     {selectedHome?.zip && (
                       <p className="mt-1 text-xs font-medium text-slate-500">
                         Near {selectedHome.zip}
@@ -1467,6 +1891,754 @@ function RecentNearbySales({ nearbySales, selectedHome }) {
 }
 
 
+function BuyerDemandSnapshot({ market, selectedHome, timingScore }) {
+  const demandStatus = market.demand === "High" ? "Strong Seller Market" : "Healthy Seller Market";
+  const listSaleNumber = parseFloat(String(market.listSale || "0").replace("%", ""));
+  const marketPressure =
+    listSaleNumber >= 100
+      ? "Homes are selling at or above asking, which can support stronger pricing confidence."
+      : "Buyers are showing some pricing sensitivity, so positioning matters more.";
+  const inventoryLabel = market.active <= 25 ? "Limited Inventory" : market.active <= 40 ? "Moderate Inventory" : "Active Competition";
+  const speedLabel = market.dom <= 10 ? "Fast-moving market" : market.dom <= 17 ? "Steady buyer activity" : "Longer decision window";
+
+  return (
+    <section id="buyer-demand" className="mx-auto max-w-6xl px-4 py-14 sm:px-6 lg:px-8">
+      <div className="rounded-[2.5rem] border border-slate-200 bg-white p-6 shadow-sm sm:p-8 lg:p-10">
+        <div className="grid gap-8 lg:grid-cols-[.9fr_1.1fr] lg:items-start">
+          <div>
+            <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-700">
+              Buyer demand snapshot
+            </p>
+            <h2 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
+              How buyers are behaving right now
+            </h2>
+            <p className="mt-3 text-sm leading-6 text-slate-600">
+              Understand how quickly comparable homes are selling, how close buyers are paying to list price, and how much competition exists before you choose a pricing strategy.
+            </p>
+
+            <div className="mt-6 rounded-[1.8rem] border border-emerald-100 bg-emerald-50/70 p-5">
+              <div className="flex items-start gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-white text-emerald-600 shadow-sm">
+                  <TrendingUp size={23} />
+                </div>
+                <div>
+                  <p className="text-lg font-bold text-slate-950">{demandStatus}</p>
+                  <p className="mt-2 text-sm leading-6 text-slate-700">
+                    {selectedHome?.zip ? `Based on activity near ${selectedHome.zip}, ` : ""}
+                    comparable homes are showing {speedLabel.toLowerCase()} with a {market.listSale} sale-to-list ratio.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <DemandMetricCard
+                label="Average Days on Market"
+                value={`${market.dom} Days`}
+                helper={speedLabel}
+                icon={CalendarDays}
+              />
+              <DemandMetricCard
+                label="Sale-to-List Ratio"
+                value={market.listSale}
+                helper={marketPressure}
+                icon={BarChart3}
+              />
+              <DemandMetricCard
+                label="Recent Sales"
+                value={`${market.sold} Closed`}
+                helper="Recent closings help define realistic pricing boundaries."
+                icon={CheckCircle2}
+              />
+              <DemandMetricCard
+                label="Inventory Level"
+                value={`${market.active} Active`}
+                helper={inventoryLabel}
+                icon={Home}
+              />
+            </div>
+
+            <div className="mt-5 rounded-[1.6rem] border border-blue-100 bg-blue-50/60 p-5">
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-[0.14em] text-blue-700">
+                    Seller timing score
+                  </p>
+                  <p className="mt-1 text-sm leading-6 text-slate-700">
+                    A higher score suggests stronger current seller positioning.
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white px-5 py-4 text-center shadow-sm">
+                  <p className="text-3xl font-bold text-blue-700">{timingScore}/100</p>
+                  <p className="mt-1 text-xs font-semibold text-slate-500">Market timing</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function DemandMetricCard({ label, value, helper, icon: Icon }) {
+  return (
+    <div className="rounded-[1.6rem] border border-slate-200 bg-slate-50 p-5 shadow-sm">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">{label}</p>
+          <p className="mt-2 text-2xl font-bold tracking-tight text-slate-950">{value}</p>
+        </div>
+        <div className="rounded-2xl bg-white p-3 text-blue-700 shadow-sm">
+          <Icon size={21} />
+        </div>
+      </div>
+      <p className="mt-4 text-sm leading-6 text-slate-600">{helper}</p>
+    </div>
+  );
+}
+
+
+
+
+function SellerOpportunityScore({ market, selectedHome, timingScore }) {
+  const listSaleNumber = parseFloat(String(market.listSale || "0").replace("%", ""));
+  const pricingPower = listSaleNumber >= 100 ? "Strong" : listSaleNumber >= 98 ? "Balanced" : "Price Sensitive";
+  const inventoryPressure = market.active <= 25 ? "Low" : market.active <= 40 ? "Moderate" : "Elevated";
+  const demandSignal = market.demand === "High" ? "High" : "Steady";
+  const timingSignal = timingScore >= 90 ? "Favorable" : timingScore >= 82 ? "Good" : "Developing";
+  const opportunityScore = Math.min(
+    98,
+    Math.max(
+      62,
+      Math.round(
+        timingScore +
+          (listSaleNumber >= 100 ? 3 : listSaleNumber >= 98 ? 1 : -3) +
+          (market.active <= 25 ? 3 : market.active <= 40 ? 1 : -2) +
+          (market.dom <= 10 ? 2 : market.dom <= 17 ? 0 : -3)
+      )
+    )
+  );
+
+  const factors = [
+    {
+      label: "Pricing Power",
+      value: pricingPower,
+      helper:
+        listSaleNumber >= 100
+          ? "Recent buyers are paying at or above list price."
+          : "Buyers may be comparing value more carefully.",
+      icon: DollarSign,
+    },
+    {
+      label: "Buyer Demand",
+      value: demandSignal,
+      helper: `${market.sold} recent sales show active buyer movement.`,
+      icon: TrendingUp,
+    },
+    {
+      label: "Inventory Pressure",
+      value: inventoryPressure,
+      helper: `${market.active} active listings shape current competition.`,
+      icon: Home,
+    },
+    {
+      label: "Market Timing",
+      value: timingSignal,
+      helper: `${market.dom} average days on market near ${selectedHome?.zip || "this area"}.`,
+      icon: CalendarDays,
+    },
+  ];
+
+  return (
+    <section id="opportunity-score" className="bg-slate-950 px-4 py-14 text-white sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
+        <div className="grid gap-8 lg:grid-cols-[.9fr_1.1fr] lg:items-center">
+          <div>
+            <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-300">
+              Seller Insight Score™
+            </p>
+            <h2 className="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">
+              Your current seller position
+            </h2>
+            <p className="mt-3 text-sm leading-6 text-slate-300">
+              Seller Insight Score™ combines recent sales, buyer demand, active competition, pricing position, and market timing into one simple seller-readiness signal.
+            </p>
+
+            <div className="mt-6 rounded-[1.8rem] border border-white/10 bg-white/5 p-5">
+              <div className="flex items-start gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-blue-500/15 text-blue-200">
+                  <ShieldCheck size={23} />
+                </div>
+                <div>
+                  <p className="font-bold text-white">Proprietary seller signal</p>
+                  <p className="mt-2 text-sm leading-6 text-slate-300">
+                    A higher Seller Insight Score™ suggests stronger current positioning, but final strategy should still be calibrated against live MLS data, property condition, and seller goals.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-[2.5rem] border border-white/10 bg-white p-6 text-slate-950 shadow-2xl shadow-blue-950/30 sm:p-8">
+            <div className="flex flex-col gap-6 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-[0.14em] text-slate-500">
+                  Seller Insight Score™
+                </p>
+                <div className="mt-3 flex items-end gap-2">
+                  <p className="text-6xl font-bold tracking-tight text-blue-700">{opportunityScore}</p>
+                  <p className="pb-2 text-xl font-bold text-slate-400">/100</p>
+                </div>
+                <p className="mt-3 text-sm leading-6 text-slate-600">
+                  Based on local market activity near {selectedHome?.zip || "the selected property"}.
+                </p>
+              </div>
+
+              <div className="rounded-[2rem] bg-emerald-50 px-6 py-5 text-center">
+                <p className="text-xs font-bold uppercase tracking-[0.14em] text-emerald-700">Signal</p>
+                <p className="mt-1 text-2xl font-bold text-emerald-700">
+                  {opportunityScore >= 88 ? "Strong" : opportunityScore >= 80 ? "Good" : "Watch"}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-7 grid gap-4 sm:grid-cols-2">
+              {factors.map(({ label, value, helper, icon: Icon }) => (
+                <div key={label} className="rounded-[1.6rem] border border-slate-200 bg-slate-50 p-5">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">{label}</p>
+                      <p className="mt-2 text-xl font-bold text-slate-950">{value}</p>
+                    </div>
+                    <div className="rounded-2xl bg-white p-3 text-blue-700 shadow-sm">
+                      <Icon size={21} />
+                    </div>
+                  </div>
+                  <p className="mt-4 text-sm leading-6 text-slate-600">{helper}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+
+
+function SellerActionPlan({ market, selectedHome, timingScore, onRequestReport }) {
+  const isStrongTiming = timingScore >= 88;
+  const isFastMarket = market.dom <= 14;
+  const actionSignal = isStrongTiming ? "Launch Ready" : timingScore >= 82 ? "Prep First" : "Strategic Review";
+  const primaryTimeline = isStrongTiming ? "Next 14–21 days" : timingScore >= 82 ? "Next 30–45 days" : "After pricing and prep review";
+
+  const actionWeeks = [
+    {
+      label: "Step 1",
+      title: "Confirm pricing position",
+      timing: "Now",
+      items: [
+        "Compare your estimated value against active competition",
+        "Review recent nearby sales and sale-to-list pressure",
+        "Choose an aggressive, balanced, or premium launch strategy",
+      ],
+    },
+    {
+      label: "Step 2",
+      title: "Prepare the home for buyer attention",
+      timing: isFastMarket ? "7–14 days" : "2–4 weeks",
+      items: [
+        "Prioritize high-visibility repairs and presentation items",
+        "Plan photography, staging, cleaning, and launch materials",
+        "Reduce buyer objections before the first showing",
+      ],
+    },
+    {
+      label: "Step 3",
+      title: "Launch with a seller strategy",
+      timing: primaryTimeline,
+      items: [
+        "Go live when pricing, presentation, and timing are aligned",
+        "Track showing activity and buyer feedback in the first week",
+        "Adjust quickly if inventory or buyer urgency shifts",
+      ],
+    },
+  ];
+
+  const outcomeCards = [
+    {
+      label: "Expected Buyer Activity",
+      value: isFastMarket ? "Strong Early Interest" : "Steady Engagement",
+      helper: `${market.dom} average days on market suggests ${isFastMarket ? "buyers are moving quickly" : "buyers may take more time to compare options"}.`,
+    },
+    {
+      label: "Primary Risk",
+      value: market.active > 40 ? "Competition" : "Pricing Precision",
+      helper: market.active > 40
+        ? `${market.active} active listings means buyers have more alternatives.`
+        : "The biggest opportunity is launching at a price that creates confidence and urgency.",
+    },
+    {
+      label: "Best Next Move",
+      value: actionSignal,
+      helper: `Recommended plan based on current market timing near ${selectedHome?.zip || "the selected area"}.`,
+    },
+  ];
+
+  return (
+    <section id="seller-action-plan" className="bg-slate-50/70 px-4 py-14 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
+        <div className="grid gap-8 lg:grid-cols-[.88fr_1.12fr] lg:items-start">
+          <div>
+            <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-700">
+              Seller action plan
+            </p>
+            <h2 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
+              What to do before you list
+            </h2>
+            <p className="mt-3 text-sm leading-6 text-slate-600">
+              Seller Insight turns the market data into a practical next-step plan so homeowners can move from curiosity to a clear listing strategy.
+            </p>
+
+            <div className="mt-6 rounded-[2rem] border border-blue-100 bg-white p-6 shadow-sm">
+              <div className="flex items-start gap-4">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-blue-50 text-blue-700">
+                  <ClipboardList size={24} />
+                </div>
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-[0.14em] text-blue-700">
+                    Recommended Path
+                  </p>
+                  <p className="mt-1 text-3xl font-bold tracking-tight text-slate-950">
+                    {actionSignal}
+                  </p>
+                  <p className="mt-2 text-sm leading-6 text-slate-600">
+                    Suggested timeline: <span className="font-bold text-slate-950">{primaryTimeline}</span>. Final timing should account for condition, prep needs, buyer demand, and competing listings.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={onRequestReport}
+                className="mt-6 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-4 text-sm font-bold text-white shadow-sm transition hover:bg-blue-800"
+              >
+                Build My Seller Plan
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            {actionWeeks.map((week) => (
+              <div key={week.title} className="rounded-[1.8rem] border border-slate-200 bg-white p-6 shadow-sm">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div>
+                    <p className="text-xs font-bold uppercase tracking-[0.14em] text-blue-700">
+                      {week.label}
+                    </p>
+                    <h3 className="mt-2 text-xl font-bold tracking-tight text-slate-950">
+                      {week.title}
+                    </h3>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm font-bold text-slate-700">
+                    {week.timing}
+                  </div>
+                </div>
+
+                <div className="mt-5 grid gap-3">
+                  {week.items.map((item) => (
+                    <div key={item} className="flex gap-3 rounded-2xl bg-slate-50 p-4 text-sm leading-6 text-slate-700">
+                      <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-600" size={17} />
+                      <span>{item}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="mt-6 grid gap-4 md:grid-cols-3">
+          {outcomeCards.map((card) => (
+            <div key={card.label} className="rounded-[1.7rem] border border-slate-200 bg-white p-5 shadow-sm">
+              <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">
+                {card.label}
+              </p>
+              <p className="mt-2 text-xl font-bold tracking-tight text-slate-950">
+                {card.value}
+              </p>
+              <p className="mt-3 text-sm leading-6 text-slate-600">
+                {card.helper}
+              </p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function MarketTimingForecast({ market, selectedHome, timingScore }) {
+  const urgencyLevel = market.dom <= 10 ? "High" : market.dom <= 17 ? "Steady" : "Measured";
+  const inventoryPressure = market.active <= 25 ? "Low" : market.active <= 40 ? "Moderate" : "Elevated";
+  const listingSignal = timingScore >= 90 ? "List Now" : timingScore >= 82 ? "Prepare to List" : "Watch the Market";
+  const listingWindow = timingScore >= 90 ? "Next 2–4 weeks" : timingScore >= 82 ? "Next 30–60 days" : "After preparation and market review";
+  const prepTimeline = timingScore >= 90 ? "7–14 days" : timingScore >= 82 ? "2–4 weeks" : "30–60 days";
+
+  const forecastItems = [
+    {
+      label: "Best Listing Window",
+      value: listingWindow,
+      helper: "Estimated timing based on buyer demand, active competition, and recent market speed.",
+      icon: CalendarDays,
+    },
+    {
+      label: "Buyer Urgency",
+      value: urgencyLevel,
+      helper: `${market.dom} average days on market suggests ${urgencyLevel.toLowerCase()} buyer decision speed.`,
+      icon: TrendingUp,
+    },
+    {
+      label: "Inventory Pressure",
+      value: inventoryPressure,
+      helper: `${market.active} active listings are currently shaping seller competition near ${selectedHome?.zip || "this area"}.`,
+      icon: Home,
+    },
+    {
+      label: "Prep Timeline",
+      value: prepTimeline,
+      helper: "Recommended time to finalize pricing, prep work, presentation, and launch strategy.",
+      icon: CheckCircle2,
+    },
+  ];
+
+  return (
+    <section id="market-timing" className="bg-white px-4 py-14 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
+        <div className="rounded-[2.5rem] border border-slate-200 bg-gradient-to-b from-blue-50 to-white p-6 shadow-sm sm:p-8 lg:p-10">
+          <div className="grid gap-8 lg:grid-cols-[.85fr_1.15fr] lg:items-start">
+            <div>
+              <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-700">
+                Market timing forecast
+              </p>
+              <h2 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
+                When should you prepare to list?
+              </h2>
+              <p className="mt-3 text-sm leading-6 text-slate-600">
+                Timing matters because sellers are competing for buyer attention. This forecast helps frame whether the current market favors launching soon, preparing first, or watching inventory before listing.
+              </p>
+
+              <div className="mt-6 rounded-[1.8rem] border border-blue-100 bg-white p-5 shadow-sm">
+                <div className="flex items-start gap-3">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-blue-50 text-blue-700">
+                    <ShieldCheck size={24} />
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold uppercase tracking-[0.14em] text-blue-700">
+                      Recommended Signal
+                    </p>
+                    <p className="mt-1 text-3xl font-bold tracking-tight text-slate-950">
+                      {listingSignal}
+                    </p>
+                    <p className="mt-2 text-sm leading-6 text-slate-600">
+                      Based on the current timing score of {timingScore}/100 and local activity near {selectedHome?.zip || "the selected property"}.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              {forecastItems.map(({ label, value, helper, icon: Icon }) => (
+                <div key={label} className="rounded-[1.7rem] border border-slate-200 bg-white p-5 shadow-sm">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">
+                        {label}
+                      </p>
+                      <p className="mt-2 text-xl font-bold tracking-tight text-slate-950">
+                        {value}
+                      </p>
+                    </div>
+                    <div className="rounded-2xl bg-blue-50 p-3 text-blue-700">
+                      <Icon size={21} />
+                    </div>
+                  </div>
+                  <p className="mt-4 text-sm leading-6 text-slate-600">
+                    {helper}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-7 rounded-[1.6rem] border border-emerald-100 bg-emerald-50/70 p-5">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-600" size={18} />
+              <p className="text-sm leading-6 text-slate-700">
+                The strongest listing windows usually combine strong buyer urgency, controlled inventory, polished presentation, and pricing that is aligned with today’s active competition.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function PricingPositionAnalyzer({ estimatedValue, competingListings = [], pricingStrategies = [], market, selectedHome }) {
+  const prices = [...competingListings.map((item) => item.price), estimatedValue].filter(Boolean);
+  const minPrice = Math.min(...prices) * 0.985;
+  const maxPrice = Math.max(...prices) * 1.015;
+  const range = Math.max(1, maxPrice - minPrice);
+  const valuePosition = Math.min(96, Math.max(4, ((estimatedValue - minPrice) / range) * 100));
+  const sortedListings = [...competingListings].sort((a, b) => a.price - b.price);
+  const belowCount = competingListings.filter((item) => item.price < estimatedValue).length;
+  const aboveCount = competingListings.filter((item) => item.price > estimatedValue).length;
+  const pricingPosture = belowCount >= 2 ? "Premium position" : aboveCount >= 2 ? "Value position" : "Balanced position";
+  const listSaleNumber = parseFloat(String(market.listSale || "0").replace("%", ""));
+  const pricingSignal =
+    listSaleNumber >= 100
+      ? "Recent sale-to-list performance supports confident pricing, but active listings still define what buyers can choose today."
+      : "Buyers are showing some pricing sensitivity, so a tighter launch position may create more early traction.";
+
+  return (
+    <section id="pricing-position" className="bg-white px-4 py-14 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
+        <div className="grid gap-8 lg:grid-cols-[.9fr_1.1fr] lg:items-start">
+          <div>
+            <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-700">
+              Pricing position analyzer
+            </p>
+            <h2 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
+              How your home may be positioned
+            </h2>
+            <p className="mt-3 text-sm leading-6 text-slate-600">
+              Compare your estimated value against active competition and review three launch strategies designed around buyer behavior, pricing pressure, and market speed.
+            </p>
+
+            <div className="mt-6 rounded-[1.8rem] border border-blue-100 bg-blue-50/70 p-5">
+              <div className="flex items-start gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-white text-blue-700 shadow-sm">
+                  <BarChart3 size={23} />
+                </div>
+                <div>
+                  <p className="text-lg font-bold text-slate-950">{pricingPosture}</p>
+                  <p className="mt-2 text-sm leading-6 text-slate-700">
+                    {selectedHome?.zip ? `Near ${selectedHome.zip}, ` : ""}{pricingSignal}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-[2.5rem] border border-slate-200 bg-slate-50 p-6 shadow-sm sm:p-8">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-[0.14em] text-slate-500">Your estimate</p>
+                <p className="mt-1 text-4xl font-bold tracking-tight text-slate-950">{formatCurrency(estimatedValue)}</p>
+              </div>
+              <div className="rounded-2xl bg-white px-4 py-3 text-sm font-bold text-blue-700 shadow-sm">
+                Compared to {competingListings.length} active listings
+              </div>
+            </div>
+
+            <div className="mt-8 rounded-[1.8rem] bg-white p-5 shadow-sm ring-1 ring-slate-100">
+              <div className="relative h-24">
+                <div className="absolute left-0 right-0 top-11 h-2 rounded-full bg-slate-100" />
+                <div className="absolute left-0 top-8 text-xs font-bold text-slate-400">{formatCurrency(minPrice)}</div>
+                <div className="absolute right-0 top-8 text-xs font-bold text-slate-400">{formatCurrency(maxPrice)}</div>
+
+                {sortedListings.map((listing, index) => {
+                  const position = Math.min(94, Math.max(6, ((listing.price - minPrice) / range) * 100));
+                  return (
+                    <div
+                      key={`${listing.address}-marker-${index}`}
+                      className="absolute top-7 flex -translate-x-1/2 flex-col items-center"
+                      style={{ left: `${position}%` }}
+                    >
+                      <div className="h-5 w-1 rounded-full bg-slate-300" />
+                      <p className="mt-2 whitespace-nowrap text-[11px] font-bold text-slate-500">{formatCurrency(listing.price)}</p>
+                    </div>
+                  );
+                })}
+
+                <div
+                  className="absolute top-0 flex -translate-x-1/2 flex-col items-center"
+                  style={{ left: `${valuePosition}%` }}
+                >
+                  <div className="rounded-full bg-blue-700 px-3 py-1 text-[11px] font-bold uppercase tracking-[0.12em] text-white shadow-lg shadow-blue-200">
+                    Your Home
+                  </div>
+                  <div className="mt-2 h-10 w-1 rounded-full bg-blue-700" />
+                  <p className="mt-1 whitespace-nowrap text-xs font-bold text-blue-700">{formatCurrency(estimatedValue)}</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-5 grid gap-3 sm:grid-cols-3">
+              <div className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-100">
+                <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">Below You</p>
+                <p className="mt-2 text-2xl font-bold text-slate-950">{belowCount}</p>
+              </div>
+              <div className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-100">
+                <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">Above You</p>
+                <p className="mt-2 text-2xl font-bold text-slate-950">{aboveCount}</p>
+              </div>
+              <div className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-100">
+                <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">List/Sale</p>
+                <p className="mt-2 text-2xl font-bold text-slate-950">{market.listSale}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-8 grid gap-4 md:grid-cols-3">
+          {pricingStrategies.map((strategy) => (
+            <div
+              key={strategy.label}
+              className={`rounded-[1.8rem] border p-6 shadow-sm transition hover:-translate-y-1 ${
+                strategy.featured
+                  ? "border-blue-200 bg-blue-50/70 shadow-blue-100/50"
+                  : "border-slate-200 bg-white hover:border-blue-100 hover:shadow-xl hover:shadow-blue-100/40"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <p className={`text-xs font-bold uppercase tracking-[0.14em] ${strategy.featured ? "text-blue-700" : "text-slate-500"}`}>
+                    {strategy.label}
+                  </p>
+                  <p className="mt-2 text-3xl font-bold tracking-tight text-slate-950">{formatCurrency(strategy.price)}</p>
+                  <p className="mt-2 text-sm font-bold text-blue-700">{strategy.tone}</p>
+                </div>
+                {strategy.featured && (
+                  <span className="rounded-full bg-blue-700 px-3 py-1 text-[11px] font-bold uppercase tracking-[0.12em] text-white">
+                    Suggested
+                  </span>
+                )}
+              </div>
+
+              <p className="mt-4 text-sm leading-6 text-slate-600">{strategy.summary}</p>
+
+              <div className="mt-5 space-y-3">
+                {strategy.bullets.map((bullet) => (
+                  <div key={bullet} className="flex items-start gap-3 text-sm leading-6 text-slate-700">
+                    <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-600" size={17} />
+                    <span>{bullet}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-6 rounded-[1.6rem] border border-slate-200 bg-slate-50 p-5">
+          <div className="flex items-start gap-3">
+            <ShieldCheck className="mt-0.5 shrink-0 text-blue-700" size={18} />
+            <p className="text-sm leading-6 text-slate-700">
+              Pricing recommendations are planning estimates only. Final pricing should be adjusted for condition, upgrades, lot, views, showing readiness, and live MLS competition before launch.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function CompetingListingsSnapshot({ competingListings = [], selectedHome, unavailable }) {
+  return (
+    <section id="competing-listings" className="bg-slate-50/70 px-4 py-14 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
+        <div className="max-w-3xl">
+          <p className="text-sm font-bold uppercase tracking-[0.16em] text-blue-700">
+            Active competition
+          </p>
+          <h2 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
+            Competing Listings
+          </h2>
+          <p className="mt-3 text-sm leading-6 text-slate-600">
+            Sellers do not only compete with recent sales — they compete with what buyers can choose today. Active competition helps shape pricing strategy, preparation priorities, and market positioning.
+          </p>
+        </div>
+
+        {!competingListings.length && <p className="mt-5 text-sm text-slate-600">{unavailable ? "Listing data unavailable from the demo feed." : "No matching demo listings returned for this ZIP code."}</p>}
+        <div className="mt-8 grid gap-4 md:grid-cols-3">
+          {competingListings.slice(0, 3).map((listing, index) => (
+            <div
+              key={`${listing.address}-${index}`}
+              className="rounded-[1.8rem] border border-slate-200 bg-white p-6 shadow-sm transition hover:-translate-y-1 hover:border-amber-100 hover:shadow-xl hover:shadow-amber-100/40"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-[0.12em] text-blue-700">
+                    Active Listing {index + 1}
+                  </p>
+                  <h3 className="mt-2 text-lg font-bold tracking-tight text-slate-950">
+                    {listing.address}
+                  </h3>
+                  {listing.courtesy && <p className="text-xs text-slate-500">Listing courtesy of {listing.courtesy}</p>}
+                  {selectedHome?.zip && (
+                    <p className="mt-1 text-xs font-medium text-slate-500">
+                      Competing near {selectedHome.zip}
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-2xl bg-amber-50 p-3 text-amber-600">
+                  <Home size={21} />
+                </div>
+              </div>
+
+              <div className="mt-6 rounded-3xl bg-slate-50 p-5">
+                <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">
+                  List Price
+                </p>
+                <p className="mt-2 text-3xl font-bold tracking-tight text-slate-950">
+                  {formatCurrency(listing.price)}
+                </p>
+              </div>
+
+              <div className="mt-5 space-y-3 text-sm">
+                <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-3">
+                  <span className="text-slate-500">Details</span>
+                  <span className="text-right font-bold text-slate-950">{listing.detail}</span>
+                </div>
+
+                <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-3">
+                  <span className="text-slate-500">Days Active</span>
+                  <span className="text-right font-bold text-slate-950">{listing.daysActive == null ? "Unavailable" : `${listing.daysActive} days`}</span>
+                </div>
+
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">
+                    Seller Insight
+                  </p>
+                  <p className="mt-2 text-sm leading-6 text-slate-600">
+                    {listing.insight}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-6 rounded-[1.6rem] border border-amber-100 bg-amber-50/60 p-5">
+          <div className="flex items-start gap-3">
+            <ShieldCheck className="mt-0.5 shrink-0 text-amber-600" size={18} />
+            <p className="text-sm leading-6 text-slate-700">
+              Active listings show what buyers are comparing against right now. This helps sellers decide whether to lead on price, condition, presentation, or timing.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function PreviewCard({ selectedHome, calc, totals, market, timingScore, isAnalyzing }) {
   return (
     <div className="mx-auto max-w-md overflow-hidden rounded-[2rem] bg-slate-100 shadow-xl shadow-blue-100 ring-1 ring-slate-200 lg:max-w-lg">
@@ -1474,7 +2646,7 @@ function PreviewCard({ selectedHome, calc, totals, market, timingScore, isAnalyz
       <div className="bg-white p-4 sm:p-5">
         <p className="text-xs font-bold uppercase tracking-[0.16em] text-slate-500">{selectedHome ? selectedHome.city + " seller preview" : "Seller preview"}</p>
         <div className="mt-4 grid grid-cols-2 gap-3">
-          {isAnalyzing ? <div className="col-span-2 rounded-2xl bg-blue-50 p-4 text-center"><Loader2 className="mx-auto animate-spin text-blue-700" /><p className="mt-2 text-sm font-bold text-blue-700">Building seller insights...</p></div> : <><Stat label="Estimated Value" value={formatCurrency(calc.value)} icon={Home} /><Stat label="Estimated Net Proceeds" value={formatCurrency(totals.net)} icon={DollarSign} green /><Stat label="Buyer Demand" value={market.demand} icon={BarChart3} green /><Stat label="Timing Score" value={`${timingScore}/100`} icon={CalendarDays} green /></>}
+          {isAnalyzing ? <div className="col-span-2 rounded-2xl bg-blue-50 p-4 text-center"><Loader2 className="mx-auto animate-spin text-blue-700" /><p className="mt-2 text-sm font-bold text-blue-700">Building seller insights...</p></div> : <><Stat label="Estimated Value" value="Unavailable" icon={Home} /><Stat label="Net Proceeds" value="Use calculator" icon={DollarSign} /><Stat label="Buyer Demand" value="Unavailable" icon={BarChart3} /><Stat label="Timing Score" value="Unavailable" icon={CalendarDays} /></>}
         </div>
       </div>
     </div>
@@ -1487,24 +2659,24 @@ function LeadPanel({ showLead, setShowLead, submitted, setSubmitted, form, setFo
       {!showLead && !submitted ? (
         <div>
           <LockKeyhole className="text-blue-200" size={30} />
-          <h2 className="mt-4 text-2xl font-semibold tracking-tight">Want the precise seller strategy?</h2>
-          <p className="mt-3 text-sm leading-6 text-slate-300">Preview the numbers first. Then request a custom valuation, net sheet, and prep strategy when you’re ready.</p>
-          <button onClick={() => setShowLead(true)} className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-4 text-sm font-bold text-white transition hover:bg-blue-500">Unlock Custom Report</button>
-          <p className="mt-4 text-xs leading-5 text-slate-300">This keeps the site helpful first and uses the form only after value is shown.</p>
+          <h2 className="mt-4 text-2xl font-semibold tracking-tight">Get your full Seller Strategy Report</h2>
+          <p className="mt-3 text-sm leading-6 text-slate-300">Your preview is ready. Unlock a clean report with your score, pricing position, competing listings, action plan, and proceeds estimate.</p>
+          <button onClick={() => setShowLead(true)} className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-4 text-sm font-bold text-white transition hover:bg-blue-500">Unlock My Full Report</button>
+          <p className="mt-4 text-xs leading-5 text-slate-300">No obligation. Your information is used to prepare the seller report and follow up with next steps.</p>
         </div>
       ) : submitted ? (
         <div className="rounded-2xl border border-emerald-400/30 bg-emerald-500/10 p-5"><CheckCircle2 className="text-emerald-300" size={30} /><h3 className="mt-3 text-lg font-bold">Request received</h3><p className="mt-2 text-sm leading-6 text-slate-300">Thanks{form.name ? `, ${form.name}` : ""}. Your seller strategy report request has been captured.</p>{deliveryMessage && <div className={`mt-4 rounded-xl p-3 text-sm leading-6 ${deliveryStatus === "sent" ? "bg-emerald-400/10 text-emerald-100" : deliveryStatus === "sending" ? "bg-blue-400/10 text-blue-100" : "bg-white/10 text-slate-300"}`}>{deliveryMessage}</div>}<button onClick={onViewReport} className="mt-5 w-full rounded-xl bg-blue-600 px-5 py-3.5 text-sm font-bold text-white transition hover:bg-blue-500">Preview Seller Report</button><button onClick={() => { setSubmitted(false); setShowLead(true); }} className="mt-4 text-sm font-bold text-blue-200">Submit another request</button></div>
       ) : (
         <div>
           <ClipboardList className="text-blue-200" size={30} />
-          <h2 className="mt-4 text-2xl font-semibold tracking-tight">Get your custom seller report</h2>
-          <p className="mt-3 text-sm leading-6 text-slate-300">Receive a personalized home value, estimated net proceeds, and local market snapshot{selectedHome ? ` for ${selectedHome.address}` : ""}.</p>
+          <h2 className="mt-4 text-2xl font-semibold tracking-tight">Confirm where to send your report</h2>
+          <p className="mt-3 text-sm leading-6 text-slate-300">We will prepare a printable Seller Strategy Report with your value range, Seller Insight Score™, pricing strategy, net proceeds, and local market snapshot{selectedHome ? ` for ${selectedHome.address}` : ""}.</p>
           <form className="mt-6 space-y-3" onSubmit={submitLead}>
             <input required value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} className="w-full rounded-xl border border-white/10 bg-white px-4 py-3 text-sm text-slate-950 outline-none ring-blue-400 transition focus:ring-2" placeholder="Full Name" />
             <input required value={form.phone} onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))} className="w-full rounded-xl border border-white/10 bg-white px-4 py-3 text-sm text-slate-950 outline-none ring-blue-400 transition focus:ring-2" placeholder="Phone" />
             <input required type="email" value={form.email} onChange={(e) => setForm((p) => ({ ...p, email: e.target.value }))} className="w-full rounded-xl border border-white/10 bg-white px-4 py-3 text-sm text-slate-950 outline-none ring-blue-400 transition focus:ring-2" placeholder="Email" />
             <select required value={form.timeline} onChange={(e) => setForm((p) => ({ ...p, timeline: e.target.value }))} className="w-full rounded-xl border border-white/10 bg-white px-4 py-3 text-sm text-slate-950 outline-none ring-blue-400 transition focus:ring-2"><option value="">When are you thinking about selling?</option><option>ASAP</option><option>1–3 months</option><option>3–6 months</option><option>6+ months</option><option>Just researching</option></select>
-            <button type="submit" className="w-full rounded-xl bg-blue-600 px-5 py-4 text-sm font-bold text-white transition hover:bg-blue-500">Send My Report</button>
+            <button type="submit" className="w-full rounded-xl bg-blue-600 px-5 py-4 text-sm font-bold text-white transition hover:bg-blue-500">Preview My Seller Strategy Report</button>
           </form>
           <p className="mt-3 text-center text-xs text-slate-300">Your information is safe and never shared.</p>
         </div>
@@ -1513,17 +2685,31 @@ function LeadPanel({ showLead, setShowLead, submitted, setSubmitted, form, setFo
   );
 }
 
-function SellerReportModal({ selectedHome, calc, totals, market, timingScore, form, reetBreakdown, localTax, onClose }) {
+function SellerReportModal({
+  selectedHome,
+  calc,
+  totals,
+  market,
+  timingScore,
+  form,
+  reetBreakdown,
+  localTax,
+  nearbySales = [],
+  competingListings = [],
+  pricingStrategies = [],
+  onClose,
+}) {
   const reportDate = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
   const propertyAddress = selectedHome?.address || "Property Address Not Selected";
   const ownerName = form.name || "Seller";
 
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[100] overflow-y-auto bg-slate-950/70 p-4 backdrop-blur-sm">
+    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[100] overflow-y-auto bg-slate-950/70 p-4 backdrop-blur-sm print:static print:overflow-visible print:bg-white print:p-0 print:backdrop-blur-0">
+      <style>{`@media print { @page { margin: 0.45in; } body { -webkit-print-color-adjust: exact; print-color-adjust: exact; } .print-break { break-before: page; } }`}</style>
       <div className="mx-auto max-w-5xl">
         <div className="mb-4 flex items-center justify-between gap-3 print:hidden">
           <button onClick={onClose} className="rounded-xl bg-white px-4 py-2 text-sm font-bold text-slate-900 shadow-sm">Close</button>
-          <button onClick={() => window.print()} className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-700">Print / Save PDF</button>
+          <button onClick={() => window.print()} className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-700">Print / Save PDF Report</button>
         </div>
 
         <div className="overflow-hidden rounded-[2rem] bg-white shadow-2xl print:rounded-none print:shadow-none">
@@ -1597,6 +2783,74 @@ function SellerReportModal({ selectedHome, calc, totals, market, timingScore, fo
                   <ReportMetric label="Avg. Days" value={market.dom} />
                   <ReportMetric label="List/Sale" value={market.listSale} />
                   <ReportMetric label="Active Listings" value={market.active} />
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-8 grid gap-6 lg:grid-cols-3 print-break">
+              <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h4 className="font-bold text-slate-950">Pricing Strategy</h4>
+                <div className="mt-4 space-y-3">
+                  {pricingStrategies.slice(0, 3).map((strategy) => (
+                    <div key={strategy.label} className={`rounded-2xl p-4 ${strategy.featured ? "bg-blue-50 ring-1 ring-blue-100" : "bg-slate-50"}`}>
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-sm font-bold text-slate-950">{strategy.label}</p>
+                        <p className="text-sm font-bold text-blue-700">{formatCurrency(strategy.price)}</p>
+                      </div>
+                      <p className="mt-2 text-xs leading-5 text-slate-600">{strategy.tone}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h4 className="font-bold text-slate-950">Recent Nearby Sales</h4>
+                <div className="mt-4 space-y-3">
+                  {nearbySales.slice(0, 3).map((sale, index) => (
+                    <div key={`${sale.address}-${index}`} className="rounded-2xl bg-slate-50 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-sm font-bold text-slate-950">{sale.address}</p>
+                        <p className="text-sm font-bold text-emerald-600">{formatCurrency(sale.price)}</p>
+                      </div>
+                      <p className="mt-2 text-xs leading-5 text-slate-600">{sale.detail} • {sale.delta}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h4 className="font-bold text-slate-950">Active Competition</h4>
+                <div className="mt-4 space-y-3">
+                  {competingListings.slice(0, 3).map((listing, index) => (
+                    <div key={`${listing.address}-${index}`} className="rounded-2xl bg-slate-50 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-sm font-bold text-slate-950">{listing.address}</p>
+                        <p className="text-sm font-bold text-blue-700">{formatCurrency(listing.price)}</p>
+                      </div>
+                      <p className="mt-2 text-xs leading-5 text-slate-600">{listing.detail} • {listing.daysActive == null ? "Unavailable" : `${listing.daysActive} days`} active</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-8 rounded-3xl border border-emerald-100 bg-emerald-50 p-5">
+              <h4 className="font-bold text-slate-950">Suggested Seller Action Plan</h4>
+              <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                <div className="rounded-2xl bg-white p-4 shadow-sm">
+                  <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">Step 1</p>
+                  <p className="mt-2 text-sm font-bold text-slate-950">Confirm value range</p>
+                  <p className="mt-2 text-xs leading-5 text-slate-600">Review live comps, active competition, and property condition.</p>
+                </div>
+                <div className="rounded-2xl bg-white p-4 shadow-sm">
+                  <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">Step 2</p>
+                  <p className="mt-2 text-sm font-bold text-slate-950">Prepare launch plan</p>
+                  <p className="mt-2 text-xs leading-5 text-slate-600">Finalize pricing, photography, prep items, and marketing timeline.</p>
+                </div>
+                <div className="rounded-2xl bg-white p-4 shadow-sm">
+                  <p className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500">Step 3</p>
+                  <p className="mt-2 text-sm font-bold text-slate-950">Launch strategically</p>
+                  <p className="mt-2 text-xs leading-5 text-slate-600">Maximize first-week exposure and monitor buyer response.</p>
                 </div>
               </div>
             </div>
