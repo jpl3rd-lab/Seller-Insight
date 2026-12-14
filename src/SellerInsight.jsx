@@ -496,6 +496,8 @@ export default function SellerEducationMobileFirstHomepage() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [addressQuery, setAddressQuery] = useState("");
   const [selectedHome, setSelectedHome] = useState(null);
+  const [listingData, setListingData] = useState({ active: [], closed: [], activeError: false, closedError: false });
+  const [searchError, setSearchError] = useState("");
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [showLead, setShowLead] = useState(false);
   const [submitted, setSubmitted] = useState(false);
@@ -586,41 +588,17 @@ export default function SellerEducationMobileFirstHomepage() {
     return Math.min(96, base + domBoost);
   }, [market]);
 
-  const nearbySales = useMemo(() => {
-    const multiplier = calc.value / 1245000;
-    return nearbySalesBase.map((sale, index) => ({
-      ...sale,
-      price: Math.round((sale.price * multiplier + index * 12000) / 1000) * 1000,
-    }));
-  }, [calc.value]);
-
-  const competingListings = useMemo(() => {
-    const multiplier = calc.value / 945000;
-
-    return [
-      {
-        address: "Active Listing 1",
-        price: Math.round((925000 * multiplier) / 1000) * 1000,
-        detail: "3 bed • 2 bath • 1,850 sqft",
-        daysActive: 8,
-        insight: "Recently listed and positioned close to current buyer expectations.",
-      },
-      {
-        address: "Active Listing 2",
-        price: Math.round((949000 * multiplier) / 1000) * 1000,
-        detail: "4 bed • 2.5 bath • 2,040 sqft",
-        daysActive: 14,
-        insight: "Moderate market time suggests buyers may be comparing this closely against similar homes.",
-      },
-      {
-        address: "Active Listing 3",
-        price: Math.round((899000 * multiplier) / 1000) * 1000,
-        detail: "3 bed • 2 bath • 1,720 sqft",
-        daysActive: 5,
-        insight: "Lower price positioning may create pressure for nearby sellers to justify value.",
-      },
-    ];
-  }, [calc.value]);
+  const listingDetail = (item) => [item.beds != null ? `${item.beds} bed` : null, item.baths != null ? `${item.baths} bath` : null, item.sqft != null ? `${item.sqft.toLocaleString()} sqft` : null].filter(Boolean).join(" • ") || "Details unavailable";
+  const nearbySales = listingData.closed.filter(item => item.closePrice > 0).map(item => ({
+    address: item.address, price: item.closePrice,
+    detail: `${listingDetail(item)} • ${item.daysOnMarket == null ? "Sold speed unavailable" : `Sold in ${item.daysOnMarket} days`}`,
+    delta: item.listPrice > 0 ? `${((item.closePrice / item.listPrice - 1) * 100).toFixed(1)}% vs list` : "Unavailable",
+    courtesy: item.listingCourtesy,
+  }));
+  const competingListings = listingData.active.filter(item => item.listPrice > 0).map(item => ({
+    address: item.address, price: item.listPrice, detail: listingDetail(item),
+    daysActive: item.daysOnMarket, insight: "Active demo listing in the requested ZIP code.", courtesy: item.listingCourtesy,
+  }));
 
   const pricingStrategies = useMemo(() => {
     const roundTo900 = (value) => Math.max(0, Math.round(value / 10000) * 10000 - 100);
@@ -651,22 +629,26 @@ export default function SellerEducationMobileFirstHomepage() {
     ];
   }, [calc.value]);
 
-  const selectAddress = (home) => {
-    setAddressQuery(home.address);
-    setIsAnalyzing(true);
-    setShowLead(false);
-    setSubmitted(false);
-    setTimeout(() => {
-      setSelectedHome(home);
-      setCalc((prev) => ({ ...prev, value: home.value, mortgage: home.mortgage }));
-      setIsAnalyzing(false);
+  const analyzeTypedAddress = async () => {
+    if (isAnalyzing) return;
+    const address = addressQuery.trim();
+    const zip = address.match(/\b(\d{5})(?:-\d{4})?\s*$/)?.[1];
+    if (!zip) { setSearchError("Enter your address including a five-digit ZIP code."); return; }
+    setSearchError(""); setIsAnalyzing(true); setSelectedHome(null);
+    setShowLead(false); setSubmitted(false); setShowReport(false);
+    setListingData({ active: [], closed: [], activeError: false, closedError: false });
+    const load = async (status) => {
+      const response = await fetch(`/api/search?zip=${encodeURIComponent(zip)}&status=${status}&limit=50`);
+      const data = await response.json();
+      if (!response.ok || !data.success || !Array.isArray(data.listings)) throw new Error("Listing search failed");
+      return data.listings.filter(item => String(item.zip).slice(0, 5) === zip && item.status === status);
+    };
+    try {
+      const [active, closed] = await Promise.allSettled([load("Active"), load("Closed")]);
+      setListingData({ active: active.status === "fulfilled" ? active.value : [], closed: closed.status === "fulfilled" ? closed.value.sort((a,b) => (Date.parse(b.closeDate)||0)-(Date.parse(a.closeDate)||0)) : [], activeError: active.status === "rejected", closedError: closed.status === "rejected" });
+      setSelectedHome({ address, zip, city: "ZIP " + zip });
       setTimeout(() => document.querySelector("#dashboard")?.scrollIntoView({ behavior: "smooth" }), 50);
-    }, 900);
-  };
-
-  const analyzeTypedAddress = () => {
-    const exact = filteredSuggestions[0] || addressSuggestions[0];
-    selectAddress(exact);
+    } finally { setIsAnalyzing(false); }
   };
 
   const updateCalc = (field, value) => {
@@ -849,6 +831,9 @@ export default function SellerEducationMobileFirstHomepage() {
   const fullReportUnlocked = submitted;
 
   const requestReport = () => {
+    setSearchError("Automated seller reports are not available in demo mode.");
+    document.querySelector("#top")?.scrollIntoView({ behavior: "smooth" });
+    return;
     setShowLead(true);
     setTimeout(() => {
       document.querySelector("#lead")?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -921,25 +906,13 @@ export default function SellerEducationMobileFirstHomepage() {
                 <div className="relative">
                   <div className="flex items-center gap-3 rounded-2xl bg-slate-50 px-4 py-3">
                     <Search className="text-slate-400" size={20} />
-                    <input value={addressQuery} onChange={(e) => { setAddressQuery(e.target.value); setSelectedHome(null); }} onKeyDown={(e) => e.key === "Enter" && analyzeTypedAddress()} placeholder="Enter your home address" className="min-w-0 flex-1 bg-transparent text-base font-medium outline-none placeholder:text-slate-400" />
+                    <input disabled={isAnalyzing} value={addressQuery} onChange={(e) => { setAddressQuery(e.target.value); setSelectedHome(null); }} onKeyDown={(e) => e.key === "Enter" && analyzeTypedAddress()} placeholder="Enter your home address" className="min-w-0 flex-1 bg-transparent text-base font-medium outline-none placeholder:text-slate-400" />
                   </div>
-                  {addressQuery.length > 0 && !selectedHome && !isAnalyzing && (
-                    <div className="absolute left-0 right-0 top-[58px] z-20 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
-                      {filteredSuggestions.slice(0, 4).map((home) => (
-                        <button key={home.address} onClick={() => selectAddress(home)} className="flex w-full items-start gap-3 border-b border-slate-100 px-4 py-3 text-left last:border-0 hover:bg-blue-50">
-                          <MapPin className="mt-0.5 text-blue-700" size={18} />
-                          <span>
-                            <span className="block text-sm font-bold text-slate-950">{home.address}</span>
-                            <span className="mt-1 block text-xs text-slate-500">{home.beds} bed • {home.baths} bath • {home.sqft.toLocaleString()} sqft</span>
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
-                <button onClick={analyzeTypedAddress} className="mt-3 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-100 transition hover:bg-blue-800">
+                <button disabled={isAnalyzing} onClick={analyzeTypedAddress} className="mt-3 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-100 transition hover:bg-blue-800">
                   See My Seller Insights
                 </button>
+                {searchError && <p role="alert" className="mt-2 text-sm text-red-700">{searchError}</p>}
               </div>
 
               <div className="mt-5 rounded-2xl border border-blue-100 bg-blue-50/70 px-4 py-3 shadow-sm">
@@ -995,12 +968,12 @@ export default function SellerEducationMobileFirstHomepage() {
                 <a href="#net" className="rounded-2xl bg-blue-700 px-5 py-4 text-center text-sm font-bold text-white shadow-lg shadow-blue-100">Calculate Net Proceeds</a>
               </div>
 
+              <p className="mt-4 rounded-xl bg-blue-50 p-4 text-sm text-slate-700">NWMLS demo dataset — not a live market report. Listings are matched by ZIP only, not verified comparable properties. Home value, buyer demand and timing scores are not available yet. Enter your own sale price and payoff in the calculator.</p>
               <div className="mt-8 grid gap-4 md:grid-cols-3">
-                <InsightCard icon={Home} label="Estimated Value" value={formatCurrency(calc.value)} sub={`${formatCurrency(calc.value * 0.96)} – ${formatCurrency(calc.value * 1.04)}`} />
-                <InsightCard icon={BarChart3} label="Buyer Demand" value={market.demand} sub={`${market.sold} recent sales in ${selectedHome.zip}`} green />
-                <InsightCard icon={CalendarDays} label="Timing Score" value={`${timingScore}/100`} sub={`${market.dom} avg. days on market`} green />
+                <InsightCard icon={Home} label="Estimated Value" value="Unavailable" sub="Property valuation not connected" />
+                <InsightCard icon={BarChart3} label="Active demo records" value={listingData.activeError ? "Unavailable" : String(competingListings.length)} sub="Up to 50 returned records" />
+                <InsightCard icon={CalendarDays} label="Closed demo records" value={listingData.closedError ? "Unavailable" : String(nearbySales.length)} sub="Up to 50 returned records" />
               </div>
-
               <div className="mt-6 rounded-[2rem] border border-slate-200 bg-slate-50 p-5 sm:p-6">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                   <div>
@@ -1017,20 +990,16 @@ export default function SellerEducationMobileFirstHomepage() {
 
         <AnimatePresence>
           {selectedHome && !isAnalyzing && (
-            <RecentNearbySales nearbySales={nearbySales} selectedHome={selectedHome} />
+            <RecentNearbySales nearbySales={nearbySales} selectedHome={selectedHome} unavailable={listingData.closedError} />
           )}
         </AnimatePresence>
 
         <AnimatePresence>
-          {selectedHome && !isAnalyzing && (
-            <BuyerDemandSnapshot market={market} selectedHome={selectedHome} timingScore={timingScore} />
-          )}
+          {/* Advanced analytics disabled until verified data is available. */}
         </AnimatePresence>
 
         <AnimatePresence>
-          {selectedHome && !isAnalyzing && (
-            <SellerOpportunityScore market={market} selectedHome={selectedHome} timingScore={timingScore} />
-          )}
+          {/* Advanced analytics disabled until verified data is available. */}
         </AnimatePresence>
 
         <AnimatePresence>
@@ -1061,41 +1030,20 @@ export default function SellerEducationMobileFirstHomepage() {
 
             <AnimatePresence>
               {selectedHome && !isAnalyzing && (
-                <CompetingListingsSnapshot competingListings={competingListings} selectedHome={selectedHome} />
+                <CompetingListingsSnapshot competingListings={competingListings} selectedHome={selectedHome} unavailable={listingData.activeError} />
               )}
             </AnimatePresence>
 
             <AnimatePresence>
-              {selectedHome && !isAnalyzing && (
-                <PricingPositionAnalyzer
-                  estimatedValue={calc.value}
-                  competingListings={competingListings}
-                  pricingStrategies={pricingStrategies}
-                  market={market}
-                  selectedHome={selectedHome}
-                />
-              )}
+              {/* Advanced analytics disabled until verified data is available. */}
             </AnimatePresence>
 
             <AnimatePresence>
-              {selectedHome && !isAnalyzing && (
-                <MarketTimingForecast
-                  market={market}
-                  selectedHome={selectedHome}
-                  timingScore={timingScore}
-                />
-              )}
+              {/* Advanced analytics disabled until verified data is available. */}
             </AnimatePresence>
 
             <AnimatePresence>
-              {selectedHome && !isAnalyzing && (
-                <SellerActionPlan
-                  market={market}
-                  selectedHome={selectedHome}
-                  timingScore={timingScore}
-                  onRequestReport={requestReport}
-                />
-              )}
+              {/* Advanced analytics disabled until verified data is available. */}
             </AnimatePresence>
         <section id="net" className="mx-auto max-w-6xl px-4 py-14 sm:px-6 lg:px-8">
           <div className="max-w-3xl">
@@ -1472,7 +1420,7 @@ export default function SellerEducationMobileFirstHomepage() {
       </main>
 
       <AnimatePresence>
-        {showReport && (
+        {false && showReport && (
           <SellerReportModal
             selectedHome={selectedHome}
             calc={calc}
@@ -1495,7 +1443,7 @@ export default function SellerEducationMobileFirstHomepage() {
           <div>
             <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-300">Seller Insight Score™</p>
             <div className="mt-1 flex items-end gap-3">
-              <p className="text-xl font-bold text-emerald-400">{timingScore}/100</p>
+              <p className="text-xl font-bold text-emerald-400">Unavailable</p>
               <p className="pb-0.5 text-xs font-semibold text-slate-300">Net: {formatCurrency(totals.net)}</p>
             </div>
           </div>
@@ -1854,7 +1802,7 @@ function Footer({ onNavigate, compact = false }) {
 }
 
 
-function RecentNearbySales({ nearbySales, selectedHome }) {
+function RecentNearbySales({ nearbySales, selectedHome, unavailable }) {
   return (
     <section id="recent-sales" className="bg-slate-50/70 px-4 py-14 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-6xl">
@@ -1870,6 +1818,7 @@ function RecentNearbySales({ nearbySales, selectedHome }) {
           </p>
         </div>
 
+        {!nearbySales.length && <p className="mt-5 text-sm text-slate-600">{unavailable ? "Listing data unavailable from the demo feed." : "No matching demo listings returned for this ZIP code."}</p>}
         <div className="mt-8 grid gap-4 md:grid-cols-3">
           {nearbySales.slice(0, 3).map((sale, index) => {
             const detailParts = sale.detail.split("•").map((part) => part.trim());
@@ -1889,6 +1838,7 @@ function RecentNearbySales({ nearbySales, selectedHome }) {
                     <h3 className="mt-2 text-lg font-bold tracking-tight text-slate-950">
                       {sale.address}
                     </h3>
+                    {sale.courtesy && <p className="text-xs text-slate-500">Listing courtesy of {sale.courtesy}</p>}
                     {selectedHome?.zip && (
                       <p className="mt-1 text-xs font-medium text-slate-500">
                         Near {selectedHome.zip}
@@ -2603,7 +2553,7 @@ function PricingPositionAnalyzer({ estimatedValue, competingListings = [], prici
   );
 }
 
-function CompetingListingsSnapshot({ competingListings = [], selectedHome }) {
+function CompetingListingsSnapshot({ competingListings = [], selectedHome, unavailable }) {
   return (
     <section id="competing-listings" className="bg-slate-50/70 px-4 py-14 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-6xl">
@@ -2619,6 +2569,7 @@ function CompetingListingsSnapshot({ competingListings = [], selectedHome }) {
           </p>
         </div>
 
+        {!competingListings.length && <p className="mt-5 text-sm text-slate-600">{unavailable ? "Listing data unavailable from the demo feed." : "No matching demo listings returned for this ZIP code."}</p>}
         <div className="mt-8 grid gap-4 md:grid-cols-3">
           {competingListings.slice(0, 3).map((listing, index) => (
             <div
@@ -2633,6 +2584,7 @@ function CompetingListingsSnapshot({ competingListings = [], selectedHome }) {
                   <h3 className="mt-2 text-lg font-bold tracking-tight text-slate-950">
                     {listing.address}
                   </h3>
+                  {listing.courtesy && <p className="text-xs text-slate-500">Listing courtesy of {listing.courtesy}</p>}
                   {selectedHome?.zip && (
                     <p className="mt-1 text-xs font-medium text-slate-500">
                       Competing near {selectedHome.zip}
@@ -2662,7 +2614,7 @@ function CompetingListingsSnapshot({ competingListings = [], selectedHome }) {
 
                 <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-3">
                   <span className="text-slate-500">Days Active</span>
-                  <span className="text-right font-bold text-slate-950">{listing.daysActive} days</span>
+                  <span className="text-right font-bold text-slate-950">{listing.daysActive == null ? "Unavailable" : `${listing.daysActive} days`}</span>
                 </div>
 
                 <div>
@@ -2698,7 +2650,7 @@ function PreviewCard({ selectedHome, calc, totals, market, timingScore, isAnalyz
       <div className="bg-white p-4 sm:p-5">
         <p className="text-xs font-bold uppercase tracking-[0.16em] text-slate-500">{selectedHome ? selectedHome.city + " seller preview" : "Seller preview"}</p>
         <div className="mt-4 grid grid-cols-2 gap-3">
-          {isAnalyzing ? <div className="col-span-2 rounded-2xl bg-blue-50 p-4 text-center"><Loader2 className="mx-auto animate-spin text-blue-700" /><p className="mt-2 text-sm font-bold text-blue-700">Building seller insights...</p></div> : <><Stat label="Estimated Value" value={formatCurrency(calc.value)} icon={Home} /><Stat label="Estimated Net Proceeds" value={formatCurrency(totals.net)} icon={DollarSign} green /><Stat label="Buyer Demand" value={market.demand} icon={BarChart3} green /><Stat label="Timing Score" value={`${timingScore}/100`} icon={CalendarDays} green /></>}
+          {isAnalyzing ? <div className="col-span-2 rounded-2xl bg-blue-50 p-4 text-center"><Loader2 className="mx-auto animate-spin text-blue-700" /><p className="mt-2 text-sm font-bold text-blue-700">Building seller insights...</p></div> : <><Stat label="Estimated Value" value="Unavailable" icon={Home} /><Stat label="Net Proceeds" value="Use calculator" icon={DollarSign} /><Stat label="Buyer Demand" value="Unavailable" icon={BarChart3} /><Stat label="Timing Score" value="Unavailable" icon={CalendarDays} /></>}
         </div>
       </div>
     </div>
@@ -2879,7 +2831,7 @@ function SellerReportModal({
                         <p className="text-sm font-bold text-slate-950">{listing.address}</p>
                         <p className="text-sm font-bold text-blue-700">{formatCurrency(listing.price)}</p>
                       </div>
-                      <p className="mt-2 text-xs leading-5 text-slate-600">{listing.detail} • {listing.daysActive} days active</p>
+                      <p className="mt-2 text-xs leading-5 text-slate-600">{listing.detail} • {listing.daysActive == null ? "Unavailable" : `${listing.daysActive} days`} active</p>
                     </div>
                   ))}
                 </div>
