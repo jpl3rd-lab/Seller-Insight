@@ -526,7 +526,7 @@ export default function SellerEducationMobileFirstHomepage() {
     );
   }, [addressQuery]);
 
-  const market = selectedHome ? marketByZip[selectedHome.zip] : marketByZip["98052"];
+  const market = { demand: "Unavailable", sold: listingData.closedError ? null : listingData.closed.length, active: listingData.activeError ? null : listingData.active.length, dom: null, listSale: null, median: null };
 
   const reetBreakdown = useMemo(() => getWashingtonREETBreakdown(calc.value), [calc.value]);
   const localTax = selectedHome ? localTaxByZip[selectedHome.zip] || localTaxByZip.default : localTaxByZip.default;
@@ -582,11 +582,7 @@ export default function SellerEducationMobileFirstHomepage() {
     );
   }, []);
 
-  const timingScore = useMemo(() => {
-    const base = market.demand === "High" ? 88 : market.demand === "Strong" ? 81 : 74;
-    const domBoost = market.dom <= 10 ? 5 : market.dom <= 17 ? 2 : 0;
-    return Math.min(96, base + domBoost);
-  }, [market]);
+  const timingScore = null;
 
   const listingDetail = (item) => [item.beds != null ? `${item.beds} bed` : null, item.baths != null ? `${item.baths} bath` : null, item.sqft != null ? `${item.sqft.toLocaleString()} sqft` : null].filter(Boolean).join(" • ") || "Details unavailable";
   const nearbySales = listingData.closed.filter(item => item.closePrice > 0).map(item => ({
@@ -951,7 +947,7 @@ export default function SellerEducationMobileFirstHomepage() {
             <motion.section initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="px-4 py-14 text-center">
               <Loader2 className="mx-auto animate-spin text-blue-700" size={36} />
               <h2 className="mt-5 text-2xl font-semibold tracking-tight">Analyzing your local seller market...</h2>
-              <p className="mt-2 text-sm text-slate-500">Checking value range, buyer demand, estimated proceeds, and nearby activity.</p>
+              <p className="mt-2 text-sm text-slate-500">Retrieving available demo listing records.</p>
             </motion.section>
           )}
         </AnimatePresence>
