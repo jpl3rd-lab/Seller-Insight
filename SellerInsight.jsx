@@ -700,11 +700,262 @@ const curatedReviews = [
 ];
 
 
+// Google Maps browser key is injected by Vite at build time. Restrict it to the
+// deployed website and Maps JavaScript API + Places API (New) in Google Cloud.
+const GOOGLE_MAPS_BROWSER_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || "").trim();
+let placesLibraryPromise;
+function loadPlacesLibrary() {
+  if (window.google?.maps?.importLibrary) return window.google.maps.importLibrary("places");
+  if (!GOOGLE_MAPS_BROWSER_KEY) return Promise.reject(new Error("No browser key configured"));
+  if (!placesLibraryPromise) {
+    placesLibraryPromise = new Promise((resolve, reject) => {
+      const callbackName = "__sellerInsightGoogleMapsReady";
+      const script = document.createElement("script");
+      const timeout = setTimeout(() => finish(new Error("Address service timed out")), 12000);
+      let done = false;
+      function finish(error, library) {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        if (error) { script.remove(); reject(error); } else { resolve(library); }
+      }
+      window[callbackName] = async () => {
+        try { finish(null, await window.google.maps.importLibrary("places")); }
+        catch (error) { finish(error); }
+      };
+      script.async = true;
+      script.onerror = () => finish(new Error("Address service could not load"));
+      script.src = "https://maps.googleapis.com/maps/api/js?" + new URLSearchParams({
+        key: GOOGLE_MAPS_BROWSER_KEY, v: "weekly", loading: "async", callback: callbackName,
+        language: "en", region: "US"
+      });
+      document.head.appendChild(script);
+    }).catch(error => { placesLibraryPromise = null; throw error; });
+  }
+  return placesLibraryPromise;
+}
+
+function SellerAddressInput({ value, onChange, onSubmit, disabled, onResolving }) {
+  const enabled = Boolean(GOOGLE_MAPS_BROWSER_KEY);
+  const [focused, setFocused] = useState(false);
+  const [suggestions, setSuggestions] = useState([]);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const [status, setStatus] = useState("idle");
+  const generation = useRef(0);
+  const session = useRef(null);
+  const picked = useRef("");
+  const resolving = useRef(false);
+  const inputRef = useRef(null);
+  const blurTimer = useRef(null);
+  const touchGesture = useRef(null);
+  useEffect(() => () => clearTimeout(blurTimer.current), []);
+  const listId = React.useId();
+  const query = value.trim();
+  // A ZIP-only search stays entirely on the existing SimplyRETS path.
+  const canSuggest = enabled && focused && !disabled && query.length >= 4 &&
+    /\d/.test(query) && /[a-z]/i.test(query) && query !== picked.current && !resolving.current;
+  useEffect(() => {
+    if (!canSuggest) return;
+    const id = ++generation.current;
+    setSuggestions([]); setActiveIndex(-1); setStatus("loading");
+    const timer = setTimeout(async () => {
+      try {
+        const { AutocompleteSuggestion, AutocompleteSessionToken } = await loadPlacesLibrary();
+        if (generation.current !== id) return;
+        if (!session.current || Date.now() - session.current.started > 120000) {
+          session.current = { token: new AutocompleteSessionToken(), started: Date.now() };
+        }
+        const { suggestions: results } = await AutocompleteSuggestion.fetchAutocompleteSuggestions({
+          input: query, sessionToken: session.current.token, includedRegionCodes: ["us"],
+          locationBias: { south: 45.5, west: -124.9, north: 49.05, east: -116.8 },
+          language: "en-US", region: "us"
+        });
+        if (generation.current !== id) return;
+        const options = (results || []).map(item => item.placePrediction).filter(Boolean)
+          .filter(prediction => !prediction.types?.length || prediction.types.some(type =>
+            ["street_address", "premise", "subpremise", "route"].includes(type))).slice(0, 5);
+        setSuggestions(options); setStatus(options.length ? "ready" : "empty");
+      } catch {
+        if (generation.current === id) { setSuggestions([]); setStatus("error"); session.current = null; }
+      }
+    }, 350);
+    return () => { clearTimeout(timer); if (generation.current === id) generation.current++; };
+  }, [canSuggest, query]);
+
+  const close = () => {
+    clearTimeout(blurTimer.current);
+    touchGesture.current = null;
+    if (!resolving.current) { generation.current++; setStatus(old => ["error","detailError","incomplete","selected"].includes(old) ? old : "idle"); }
+    setFocused(false); setSuggestions([]); setActiveIndex(-1);
+  };
+  // Safari can blur the input before dispatching the option's click.
+  // Keep the dropdown mounted across a tap, and select on pointer release.
+  const scheduleClose = () => {
+    clearTimeout(blurTimer.current);
+    if (touchGesture.current) return;
+    blurTimer.current = setTimeout(close, 200);
+  };
+  const update = (text) => {
+    clearTimeout(blurTimer.current);
+    touchGesture.current = null;
+    generation.current++; picked.current = ""; resolving.current = false; onResolving(false); setFocused(true);
+    if (!text.trim()) session.current = null;
+    setSuggestions([]); setActiveIndex(-1); setStatus("idle");
+    onChange(text);
+  };
+  const select = async prediction => {
+    if (!prediction || resolving.current) return;
+    clearTimeout(blurTimer.current);
+    touchGesture.current = null;
+    const id = ++generation.current;
+    resolving.current = true; onResolving(true); setFocused(false);
+    setSuggestions([]); setActiveIndex(-1); setStatus("selecting");
+    session.current = null;
+
+    // Commit what the homeowner actually tapped immediately, even if the
+    // follow-up Place Details request is slow or returns incomplete data.
+    const stripCountry = text => String(text || "").replace(/,\s*(USA|United States)\s*$/i, "").trim();
+    const chosenText = stripCountry(prediction.text?.toString());
+    if (chosenText) { picked.current = chosenText; onChange(chosenText); }
+    inputRef.current?.blur();
+    let detailTimer;
+    try {
+      const place = prediction.toPlace();
+      await Promise.race([
+        place.fetchFields({ fields: ["formattedAddress", "addressComponents"] }),
+        new Promise((_, reject) => { detailTimer = setTimeout(() => reject(new Error("Address details timed out")), 12000); })
+      ]);
+      if (id !== generation.current) return;
+      const components = place.addressComponents || [];
+      const component = type => components.find(c => c.types?.includes(type));
+      const zip = component("postal_code")?.longText?.match(/^\d{5}$/)?.[0];
+      let address = stripCountry(place.formattedAddress) || chosenText;
+      if (zip && !/\b\d{5}(?:-\d{4})?\s*$/.test(address)) address += " " + zip;
+      if (address) { picked.current = address; onChange(address); }
+      if (!address || !/\b\d{5}(?:-\d{4})?\s*$/.test(address) || !component("street_number")) {
+        setStatus("incomplete"); return;
+      }
+      setStatus("selected");
+    } catch {
+      if (id === generation.current) setStatus(chosenText ? "detailError" : "error");
+    } finally {
+      clearTimeout(detailTimer);
+      if (id === generation.current) { resolving.current = false; onResolving(false); }
+    }
+  };
+
+  const startOptionGesture = (event, index) => {
+    clearTimeout(blurTimer.current);
+    if (event.pointerType === "mouse") {
+      event.preventDefault();
+      return;
+    }
+    touchGesture.current = {
+      index, pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false
+    };
+  };
+  const moveOptionGesture = event => {
+    const gesture = touchGesture.current;
+    if (gesture && gesture.pointerId === event.pointerId &&
+        Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 12) {
+      gesture.moved = true;
+    }
+  };
+  const endOptionGesture = (event, index, prediction) => {
+    const gesture = touchGesture.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    touchGesture.current = null;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (!gesture.moved && gesture.index === index &&
+        event.clientX >= bounds.left && event.clientX <= bounds.right &&
+        event.clientY >= bounds.top && event.clientY <= bounds.bottom &&
+        Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) <= 12) {
+      event.preventDefault();
+      select(prediction);
+    } else if (document.activeElement !== inputRef.current) {
+      scheduleClose();
+    }
+  };
+  const cancelOptionGesture = () => {
+    touchGesture.current = null;
+    if (document.activeElement !== inputRef.current) scheduleClose();
+  };
+
+  const open = focused && status === "ready" && suggestions.length > 0 && !disabled;
+  return (
+    <div className="relative">
+      <div className="flex items-center gap-3 rounded-2xl bg-slate-50 px-4 py-3">
+        <Search className="shrink-0 text-slate-400" size={20} />
+        <input ref={inputRef} disabled={disabled} value={value}
+          onChange={e => update(e.target.value)} onFocus={() => { clearTimeout(blurTimer.current); setFocused(true); }} onBlur={scheduleClose}
+          onKeyDown={e => {
+            if (e.key === "ArrowDown" && open) {
+              e.preventDefault(); setActiveIndex(i => (i + 1) % suggestions.length);
+            } else if (e.key === "ArrowUp" && open) {
+              e.preventDefault(); setActiveIndex(i => i <= 0 ? suggestions.length - 1 : i - 1);
+            } else if (e.key === "Escape") {
+              e.preventDefault(); close();
+            } else if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              if (resolving.current || disabled) return;
+              if (open && activeIndex >= 0) select(suggestions[activeIndex]);
+              else { close(); onSubmit(); }
+            }
+          }}
+          role={enabled ? "combobox" : undefined}
+          aria-autocomplete={enabled ? "list" : undefined}
+          aria-expanded={enabled ? open : undefined}
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={open && activeIndex >= 0 ? listId + "-" + activeIndex : undefined}
+          aria-label="Home address including ZIP code" autoComplete="off"
+          placeholder={enabled ? "Start typing your home address" : "Enter your address including ZIP code"}
+          className="min-w-0 flex-1 bg-transparent text-base font-medium outline-none placeholder:text-slate-400" />
+        {(status === "loading" || status === "selecting") && <Loader2 aria-hidden="true" size={17} className="shrink-0 animate-spin text-blue-700" />}
+        {status === "selected" && <CheckCircle2 aria-hidden="true" size={18} className="shrink-0 text-emerald-600" />}
+      </div>
+      {open && (
+        <div className="mt-2 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <ul role="listbox" id={listId} aria-label="Suggested home addresses" className="max-h-64 divide-y divide-slate-100 overflow-y-auto">
+            {suggestions.map((prediction,index) => (
+              <li key={prediction.placeId || index} role="presentation">
+                <button type="button" tabIndex={-1} id={listId + "-" + index} role="option"
+                  aria-selected={activeIndex === index} onMouseEnter={() => setActiveIndex(index)}
+                  onPointerDown={event => startOptionGesture(event, index)}
+                  onPointerMove={moveOptionGesture}
+                  onPointerUp={event => endOptionGesture(event, index, prediction)}
+                  onPointerCancel={cancelOptionGesture}
+                  onClick={() => select(prediction)}
+                  className={"flex w-full cursor-pointer touch-pan-y select-none items-start gap-3 px-3 py-3 text-left text-sm leading-5 " +
+                    (activeIndex === index ? "bg-blue-50 text-blue-950" : "bg-white text-slate-800 hover:bg-slate-50")}>
+                  <MapPin size={17} className="mt-0.5 shrink-0 text-blue-700" />
+                  <span>{prediction.text.toString()}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          <div className="border-t border-slate-100 px-3 py-2 text-right">
+            <span translate="no" style={{fontFamily:"Roboto,Arial,sans-serif", fontSize:"1rem", fontWeight:400, whiteSpace:"nowrap", color:"#5e5e5e"}}>Google Maps</span>
+          </div>
+        </div>
+      )}
+      <div aria-live="polite" className="text-xs text-slate-600">
+        {status === "loading" && focused && <p className="px-1 pt-2">Finding matching addresses…</p>}
+        {status === "empty" && focused && <p className="px-1 pt-2">No address suggestions. You can enter the full address and ZIP manually.</p>}
+        {status === "selecting" && <p className="px-1 pt-2">Confirming address…</p>}
+        {status === "incomplete" && <p className="px-1 pt-2">Please enter the complete street address and five-digit ZIP manually.</p>}
+        {status === "detailError" && <p className="px-1 pt-2">Your selected address is saved in the field. Please confirm the street address and ZIP before continuing.</p>}
+        {status === "error" && <p className="px-1 pt-2">Address suggestions are unavailable. You can still enter your address and ZIP manually.</p>}
+      </div>
+    </div>
+  );
+}
+
 export default function SellerEducationMobileFirstHomepage() {
   const [activePagePath, setActivePagePath] = useState(null);
   const activeSellerPage = activePagePath ? sellerPages[activePagePath] : null;
   const [menuOpen, setMenuOpen] = useState(false);
   const [addressQuery, setAddressQuery] = useState("");
+  const [addressResolving, setAddressResolving] = useState(false);
   const [selectedHome, setSelectedHome] = useState(null);
   const [listingData, setListingData] = useState({ active: [], closed: [], activeError: false, closedError: false, lastUpdate: null });
   const [profile,setProfile] = useState({...EMPTY_PROFILE});
@@ -1145,16 +1396,14 @@ export default function SellerEducationMobileFirstHomepage() {
               </p>
 
               <div className="mt-6 max-w-xl rounded-[1.7rem] border border-slate-200 bg-white p-3 shadow-lg shadow-blue-100">
-                <div className="relative">
-                  <div className="flex items-center gap-3 rounded-2xl bg-slate-50 px-4 py-3">
-                    <Search className="text-slate-400" size={20} />
-                    <input disabled={isAnalyzing} value={addressQuery} onChange={(e) => { setAddressQuery(e.target.value); setSelectedHome(null); geoRequest.current++; setGeoMessage(""); setGeoStatus("idle"); }} onKeyDown={(e) => e.key === "Enter" && analyzeTypedAddress()} aria-label="Home address including ZIP code" placeholder="Enter your address including ZIP code" className="min-w-0 flex-1 bg-transparent text-base font-medium outline-none placeholder:text-slate-400" />
-                  </div>
-                </div>
-                <button disabled={isAnalyzing} onClick={analyzeTypedAddress} className="mt-3 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-100 transition hover:bg-blue-800">
+                <SellerAddressInput value={addressQuery} disabled={isAnalyzing} onResolving={setAddressResolving}
+                  onChange={value => { setAddressQuery(value); setSelectedHome(null); setSearchError(""); geoRequest.current++; setGeoMessage(""); setGeoStatus("idle"); }}
+                  onSubmit={analyzeTypedAddress} />
+                <button disabled={isAnalyzing || addressResolving} onPointerDown={event => { if (document.activeElement?.getAttribute("aria-label") === "Home address including ZIP code") event.preventDefault(); }} onClick={analyzeTypedAddress} className="mt-3 inline-flex w-full items-center justify-center rounded-2xl bg-blue-700 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-100 transition hover:bg-blue-800 disabled:opacity-60">
                   See My Seller Insights
                 </button>
-                <p className="mt-2 px-1 text-xs text-slate-500">Include a five-digit ZIP code. Demo coverage is limited.</p>
+                <p className="mt-2 px-1 text-xs text-slate-500">{GOOGLE_MAPS_BROWSER_KEY ? "Choose a matching address, or enter your full address or five-digit ZIP manually. Demo coverage is limited." : "Include a five-digit ZIP code. Demo coverage is limited."}</p>
+                {GOOGLE_MAPS_BROWSER_KEY && <p className="mt-1 px-1 text-[11px] leading-4 text-slate-500">Address suggestions use Google Maps. See our <a href="#site-privacy" className="underline">privacy notice</a>.</p>}
                 {searchError && <p role="alert" className="mt-2 text-sm text-red-700">{searchError}</p>}
               </div>
 
@@ -2024,11 +2273,22 @@ function Footer({ onNavigate, compact = false }) {
           </div>
           <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-300">
             <span>© {new Date().getFullYear()} Seller Insight</span>
-            <span>Privacy Policy</span>
-            <span>Terms</span>
+            <a href="#site-privacy" className="underline hover:text-white">Privacy Policy</a>
+            <a href="#site-terms" className="underline hover:text-white">Terms</a>
             <span>Fair Housing</span>
             <span>DMCA</span>
             <span>IDX Data Terms</span>
+          </div>
+          <div className="mt-5 grid gap-4 text-xs leading-6 text-slate-300">
+            <details id="site-privacy" className="scroll-mt-24 rounded-xl border border-white/10 p-4">
+              <summary className="cursor-pointer font-semibold text-white">Privacy Policy</summary>
+              <p className="mt-2">When enabled, address text is sent to Google Maps to suggest addresses. Google's <a className="underline" href="https://policies.google.com/privacy" target="_blank" rel="noreferrer">Privacy Policy</a> applies to that service. Selecting an address or submitting a ZIP requests listing information from the website's listing-data integration. If you choose to find an approximate location, the entered address is sent to the U.S. Census Geocoder. The proceeds calculator is a planning tool; its financial inputs are not included in personal review requests.</p>
+              <p className="mt-2">If you voluntarily request a personal market review, the contact details, selected address and timing information you submit are delivered via Formspree to the seller advisor for follow-up. See <a className="underline" href="https://formspree.io/legal/privacy-policy/" target="_blank" rel="noreferrer">Formspree's privacy policy</a>. Website hosting and service providers may process technical request information to operate and protect the service.</p>
+            </details>
+            <details id="site-terms" className="scroll-mt-24 rounded-xl border border-white/10 p-4">
+              <summary className="cursor-pointer font-semibold text-white">Terms of Use</summary>
+              <p className="mt-2">Use this site for personal seller planning. Listing and market data displayed in demo mode are illustrative, not a verified valuation or a live market report. Confirm property facts, estimates and taxes with qualified professionals. Use of Google Maps address suggestions is also subject to the <a className="underline" href="https://www.google.com/help/terms_maps/" target="_blank" rel="noreferrer">Google Maps/Google Earth Additional Terms of Service</a> and <a className="underline" href="https://policies.google.com/terms" target="_blank" rel="noreferrer">Google Terms of Service</a>.</p>
+            </details>
           </div>
         </div>
       </div>
