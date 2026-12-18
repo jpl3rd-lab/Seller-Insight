@@ -746,6 +746,9 @@ function SellerAddressInput({ value, onChange, onSubmit, disabled, onResolving }
   const picked = useRef("");
   const resolving = useRef(false);
   const inputRef = useRef(null);
+  const blurTimer = useRef(null);
+  const touchGesture = useRef(null);
+  useEffect(() => () => clearTimeout(blurTimer.current), []);
   const listId = React.useId();
   const query = value.trim();
   // A ZIP-only search stays entirely on the existing SimplyRETS path.
@@ -780,10 +783,21 @@ function SellerAddressInput({ value, onChange, onSubmit, disabled, onResolving }
   }, [canSuggest, query]);
 
   const close = () => {
-    if (!resolving.current) { generation.current++; setStatus(old => ["error","incomplete","selected"].includes(old) ? old : "idle"); }
+    clearTimeout(blurTimer.current);
+    touchGesture.current = null;
+    if (!resolving.current) { generation.current++; setStatus(old => ["error","detailError","incomplete","selected"].includes(old) ? old : "idle"); }
     setFocused(false); setSuggestions([]); setActiveIndex(-1);
   };
+  // Safari can blur the input before dispatching the option's click.
+  // Keep the dropdown mounted across a tap, and select on pointer release.
+  const scheduleClose = () => {
+    clearTimeout(blurTimer.current);
+    if (touchGesture.current) return;
+    blurTimer.current = setTimeout(close, 200);
+  };
   const update = (text) => {
+    clearTimeout(blurTimer.current);
+    touchGesture.current = null;
     generation.current++; picked.current = ""; resolving.current = false; onResolving(false); setFocused(true);
     if (!text.trim()) session.current = null;
     setSuggestions([]); setActiveIndex(-1); setStatus("idle");
@@ -791,29 +805,80 @@ function SellerAddressInput({ value, onChange, onSubmit, disabled, onResolving }
   };
   const select = async prediction => {
     if (!prediction || resolving.current) return;
+    clearTimeout(blurTimer.current);
+    touchGesture.current = null;
     const id = ++generation.current;
     resolving.current = true; onResolving(true); setFocused(false);
     setSuggestions([]); setActiveIndex(-1); setStatus("selecting");
     session.current = null;
+
+    // Commit what the homeowner actually tapped immediately, even if the
+    // follow-up Place Details request is slow or returns incomplete data.
+    const stripCountry = text => String(text || "").replace(/,\s*(USA|United States)\s*$/i, "").trim();
+    const chosenText = stripCountry(prediction.text?.toString());
+    if (chosenText) { picked.current = chosenText; onChange(chosenText); }
+    inputRef.current?.blur();
+    let detailTimer;
     try {
       const place = prediction.toPlace();
-      await place.fetchFields({ fields: ["formattedAddress", "addressComponents"] });
+      await Promise.race([
+        place.fetchFields({ fields: ["formattedAddress", "addressComponents"] }),
+        new Promise((_, reject) => { detailTimer = setTimeout(() => reject(new Error("Address details timed out")), 12000); })
+      ]);
       if (id !== generation.current) return;
       const components = place.addressComponents || [];
       const component = type => components.find(c => c.types?.includes(type));
       const zip = component("postal_code")?.longText?.match(/^\d{5}$/)?.[0];
-      let address = String(place.formattedAddress || "").replace(/,\s*(USA|United States)\s*$/i, "").trim();
-      if (!zip || !address || !component("street_number")) {
+      let address = stripCountry(place.formattedAddress) || chosenText;
+      if (zip && !/\b\d{5}(?:-\d{4})?\s*$/.test(address)) address += " " + zip;
+      if (address) { picked.current = address; onChange(address); }
+      if (!address || !/\b\d{5}(?:-\d{4})?\s*$/.test(address) || !component("street_number")) {
         setStatus("incomplete"); return;
       }
-      if (!/\b\d{5}(?:-\d{4})?\s*$/.test(address)) address += " " + zip;
-      picked.current = address;
-      onChange(address); setStatus("selected");
+      setStatus("selected");
     } catch {
-      if (id === generation.current) setStatus("error");
+      if (id === generation.current) setStatus(chosenText ? "detailError" : "error");
     } finally {
+      clearTimeout(detailTimer);
       if (id === generation.current) { resolving.current = false; onResolving(false); }
     }
+  };
+
+  const startOptionGesture = (event, index) => {
+    clearTimeout(blurTimer.current);
+    if (event.pointerType === "mouse") {
+      event.preventDefault();
+      return;
+    }
+    touchGesture.current = {
+      index, pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false
+    };
+  };
+  const moveOptionGesture = event => {
+    const gesture = touchGesture.current;
+    if (gesture && gesture.pointerId === event.pointerId &&
+        Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 12) {
+      gesture.moved = true;
+    }
+  };
+  const endOptionGesture = (event, index, prediction) => {
+    const gesture = touchGesture.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    touchGesture.current = null;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (!gesture.moved && gesture.index === index &&
+        event.clientX >= bounds.left && event.clientX <= bounds.right &&
+        event.clientY >= bounds.top && event.clientY <= bounds.bottom &&
+        Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) <= 12) {
+      event.preventDefault();
+      select(prediction);
+    } else if (document.activeElement !== inputRef.current) {
+      scheduleClose();
+    }
+  };
+  const cancelOptionGesture = () => {
+    touchGesture.current = null;
+    if (document.activeElement !== inputRef.current) scheduleClose();
   };
 
   const open = focused && status === "ready" && suggestions.length > 0 && !disabled;
@@ -822,7 +887,7 @@ function SellerAddressInput({ value, onChange, onSubmit, disabled, onResolving }
       <div className="flex items-center gap-3 rounded-2xl bg-slate-50 px-4 py-3">
         <Search className="shrink-0 text-slate-400" size={20} />
         <input ref={inputRef} disabled={disabled} value={value}
-          onChange={e => update(e.target.value)} onFocus={() => setFocused(true)} onBlur={close}
+          onChange={e => update(e.target.value)} onFocus={() => { clearTimeout(blurTimer.current); setFocused(true); }} onBlur={scheduleClose}
           onKeyDown={e => {
             if (e.key === "ArrowDown" && open) {
               e.preventDefault(); setActiveIndex(i => (i + 1) % suggestions.length);
@@ -852,13 +917,19 @@ function SellerAddressInput({ value, onChange, onSubmit, disabled, onResolving }
         <div className="mt-2 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           <ul role="listbox" id={listId} aria-label="Suggested home addresses" className="max-h-64 divide-y divide-slate-100 overflow-y-auto">
             {suggestions.map((prediction,index) => (
-              <li key={prediction.placeId || index} id={listId + "-" + index} role="option"
-                aria-selected={activeIndex === index} onMouseEnter={() => setActiveIndex(index)}
-                onPointerDown={e => e.preventDefault()} onClick={() => select(prediction)}
-                className={"flex cursor-pointer items-start gap-3 px-3 py-3 text-sm leading-5 " +
-                  (activeIndex === index ? "bg-blue-50 text-blue-950" : "bg-white text-slate-800 hover:bg-slate-50")}>
-                <MapPin size={17} className="mt-0.5 shrink-0 text-blue-700" />
-                <span>{prediction.text.toString()}</span>
+              <li key={prediction.placeId || index} role="presentation">
+                <button type="button" tabIndex={-1} id={listId + "-" + index} role="option"
+                  aria-selected={activeIndex === index} onMouseEnter={() => setActiveIndex(index)}
+                  onPointerDown={event => startOptionGesture(event, index)}
+                  onPointerMove={moveOptionGesture}
+                  onPointerUp={event => endOptionGesture(event, index, prediction)}
+                  onPointerCancel={cancelOptionGesture}
+                  onClick={() => select(prediction)}
+                  className={"flex w-full cursor-pointer touch-pan-y select-none items-start gap-3 px-3 py-3 text-left text-sm leading-5 " +
+                    (activeIndex === index ? "bg-blue-50 text-blue-950" : "bg-white text-slate-800 hover:bg-slate-50")}>
+                  <MapPin size={17} className="mt-0.5 shrink-0 text-blue-700" />
+                  <span>{prediction.text.toString()}</span>
+                </button>
               </li>
             ))}
           </ul>
@@ -872,6 +943,7 @@ function SellerAddressInput({ value, onChange, onSubmit, disabled, onResolving }
         {status === "empty" && focused && <p className="px-1 pt-2">No address suggestions. You can enter the full address and ZIP manually.</p>}
         {status === "selecting" && <p className="px-1 pt-2">Confirming address…</p>}
         {status === "incomplete" && <p className="px-1 pt-2">Please enter the complete street address and five-digit ZIP manually.</p>}
+        {status === "detailError" && <p className="px-1 pt-2">Your selected address is saved in the field. Please confirm the street address and ZIP before continuing.</p>}
         {status === "error" && <p className="px-1 pt-2">Address suggestions are unavailable. You can still enter your address and ZIP manually.</p>}
       </div>
     </div>
